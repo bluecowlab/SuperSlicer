@@ -21,6 +21,8 @@
 #include <XCAFDoc_DocumentTool.hxx>
 #include <XCAFDoc_ShapeTool.hxx>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -564,4 +566,225 @@ TEST_CASE("Rectangular STEP unions footprints and uses the print planes for brid
         // A section corner which would lie outside the rounded bead.
         CHECK(BRepClass3d_SolidClassifier(shape, gp_Pnt(5., .22, .448), 1e-7).State() == TopAbs_IN);
     }
+}
+
+namespace {
+
+// One continuous bead through the given XY points, at the print plane z.
+StepBead flat_path(const std::vector<std::array<double, 2>> &points, double width = .4, uint16_t layer = 1,
+                   double z = .2, uint16_t object = 0)
+{
+    StepBead bead{{points.front()[0], points.front()[1], z}, layer, false, {}, object};
+    for (size_t i = 1; i < points.size(); ++i)
+        bead.segments.push_back({{points[i][0], points[i][1], z}, width, .2});
+    return bead;
+}
+
+struct RectangularExport
+{
+    TopoDS_Shape shape;
+    double volume = 0;
+    double xmin = 0, ymin = 0, zmin = 0, xmax = 0, ymax = 0, zmax = 0;
+    size_t bodies = 0;
+
+    bool contains(double x, double y, double z) const
+    {
+        return BRepClass3d_SolidClassifier(shape, gp_Pnt(x, y, z), 1e-7).State() == TopAbs_IN;
+    }
+};
+
+RectangularExport export_rectangular(const std::vector<StepBead> &beads,
+                                     StepToolpathGrouping mode = StepToolpathGrouping::RectangularByLayer)
+{
+    TestDirectory folder;
+    const auto file = folder.path / "geometry.step";
+    std::string error;
+    const bool saved = write_step(file, beads, {}, error, {mode, {}});
+    INFO(error);
+    REQUIRE(saved);
+    RectangularExport result;
+    const StepReader reader(file);
+    result.shape = reader.tool->GetShape(reader.roots.Value(1));
+    result.bodies = solids(result.shape).size();
+    GProp_GProps properties;
+    BRepGProp::VolumeProperties(result.shape, properties);
+    result.volume = properties.Mass();
+    Bnd_Box bounds;
+    BRepBndLib::AddOptimal(result.shape, bounds, false, false);
+    bounds.Get(result.xmin, result.ymin, result.zmin, result.xmax, result.ymax, result.zmax);
+    return result;
+}
+
+} // namespace
+
+TEST_CASE("Rectangular profile mitres the outer corner of a turn", "[step_toolpaths][rectangular]")
+{
+    // Footprint: two 10 x .4 mm rectangles, minus their .2 x .2 overlap, plus the .2 x .2 mitre.
+    const auto r = export_rectangular({flat_path({{0, 0}, {10, 0}, {10, 10}})});
+    CHECK(r.bodies == 1);
+    CHECK(r.volume == Approx(8. * .2).margin(1e-6));
+    CHECK(r.xmax == Approx(10.2).margin(1e-6));
+    CHECK(r.ymin == Approx(-.2).margin(1e-6));
+    CHECK(r.contains(10.15, -.15, .1));
+    CHECK_FALSE(r.contains(10.25, -.15, .1));
+}
+
+TEST_CASE("Rectangular profile closes a loop with square corners in both directions", "[step_toolpaths][rectangular]")
+{
+    for (bool clockwise : {false, true}) {
+        std::vector<std::array<double, 2>> square{{0, 0}, {10, 0}, {10, 10}, {0, 10}, {0, 0}};
+        if (clockwise)
+            std::reverse(square.begin(), square.end());
+        INFO("clockwise " << clockwise);
+        const auto r = export_rectangular({flat_path(square)});
+        CHECK(r.bodies == 1);
+        // 10.4² - 9.6² mm² over .2 mm.
+        CHECK(r.volume == Approx(16. * .2).margin(1e-6));
+        CHECK(r.xmin == Approx(-.2).margin(1e-6));
+        CHECK(r.ymax == Approx(10.2).margin(1e-6));
+        // The seam corner is filled like the others. The centre stays empty.
+        for (auto [x, y] : std::vector<std::array<double, 2>>{{-.15, -.15}, {10.15, -.15}, {10.15, 10.15}, {-.15, 10.15}})
+            CHECK(r.contains(x, y, .1));
+        CHECK_FALSE(r.contains(5, 5, .1));
+    }
+}
+
+TEST_CASE("Rectangular profile follows a discretized circle without notches", "[step_toolpaths][rectangular]")
+{
+    // With mitred joints the ring is the polygon offset by ±w/2: area = perimeter × width.
+    constexpr int n = 64;
+    constexpr double radius = 5, width = .4;
+    std::vector<std::array<double, 2>> circle;
+    for (int i = 0; i <= n; ++i) // The last point closes the loop up to rounding.
+        circle.push_back({radius * std::cos(2 * pi * i / n), radius * std::sin(2 * pi * i / n)});
+    const auto r = export_rectangular({flat_path(circle, width)});
+    CHECK(r.bodies == 1);
+    const double perimeter = 2 * n * radius * std::sin(pi / n);
+    CHECK(r.volume == Approx(perimeter * width * .2).epsilon(1e-6));
+    CHECK(r.xmax == Approx(radius + width / 2 / std::cos(pi / n)).margin(1e-6));
+    CHECK_FALSE(r.contains(0, 0, .1));
+
+    // Grid rounding must not detach any joint, wherever the ring lies on the bed.
+    for (auto [phase, cx, cy] : std::vector<std::array<double, 3>>{{.1234567, 123.4567891, 78.9012345},
+                                                                  {1.7, 151.1462325, 125.48422994},
+                                                                  {2.9, 0.000000317, 200.5}}) {
+        std::vector<std::array<double, 2>> moved;
+        for (int i = 0; i <= n; ++i)
+            moved.push_back({cx + radius * std::cos(phase + 2 * pi * i / n), cy + radius * std::sin(phase + 2 * pi * i / n)});
+        INFO("phase " << phase);
+        const auto m = export_rectangular({flat_path(moved, width)});
+        CHECK(m.bodies == 1);
+        CHECK(m.volume == Approx(perimeter * width * .2).epsilon(1e-6));
+        CHECK_FALSE(m.contains(cx, cy, .1));
+    }
+}
+
+TEST_CASE("Rectangular profile joins segments of different widths", "[step_toolpaths][rectangular]")
+{
+    SECTION("turn")
+    {
+        StepBead bead = flat_path({{0, 0}, {10, 0}, {10, 10}});
+        bead.segments[1].width = .6;
+        const auto r = export_rectangular({bead});
+        // A change of width is bevelled: 4 + 6 - .3 x .2 overlap + .3 x .2 / 2, over .2 mm.
+        CHECK(r.volume == Approx(9.97 * .2).margin(1e-6));
+        CHECK(r.xmax == Approx(10.3).margin(1e-6));
+        CHECK(r.ymin == Approx(-.2).margin(1e-6));
+        CHECK(r.contains(10.1, -.05, .1));
+        CHECK_FALSE(r.contains(10.25, -.15, .1));
+    }
+    SECTION("tapered gap fill entering a corner")
+    {
+        // Layer 2 of Forme-Box: a mitre of the oblique tapered edge would
+        // pass the outer wall at x = 170.933 by 10 µm.
+        StepBead bead{{170.71800231933594, 144.63299560546875, .5}, 2, false,
+                      {{{170.73300170898438, 144.73300170898438, .5}, 0.35601699352264404, .2},
+                       {{170.43299865722656, 144.73300170898438, .5}, 0.40000000596046448, .2}}};
+        const auto r = export_rectangular({bead});
+        CHECK(r.bodies == 1);
+        CHECK(r.xmax < 170.933);
+    }
+    SECTION("straight")
+    {
+        StepBead bead = flat_path({{0, 0}, {5, 0}, {10, 0}});
+        bead.segments[1].width = .6;
+        const auto r = export_rectangular({bead});
+        CHECK(r.volume == Approx((5 * .4 + 5 * .6) * .2).margin(1e-6));
+        CHECK(r.xmax == Approx(10.).margin(1e-6));
+    }
+}
+
+TEST_CASE("Rectangular profile clips sharp mitres and ignores reversals", "[step_toolpaths][rectangular]")
+{
+    SECTION("sharp turn")
+    {
+        const auto r = export_rectangular({flat_path({{0, 0}, {10, 0}, {0, 1}})});
+        CHECK(r.bodies == 1);
+        // Clipped at twice the half width from the corner, like Clipper's jtMiter.
+        CHECK(r.xmax == Approx(10.4).margin(.02));
+    }
+    SECTION("reversal")
+    {
+        const auto r = export_rectangular({flat_path({{0, 0}, {10, 0}, {5, 0}})});
+        CHECK(r.bodies == 1);
+        CHECK(r.volume == Approx(10 * .4 * .2).margin(1e-6));
+        CHECK(r.xmax == Approx(10.).margin(1e-6));
+    }
+}
+
+TEST_CASE("Rectangular profile joins beads only when the path continues", "[step_toolpaths][rectangular]")
+{
+    // A role change splits the path into two beads without any travel.
+    const StepBead first = flat_path({{0, 0}, {10, 0}}), second = flat_path({{10, 0}, {10, 10}});
+    const auto joined = export_rectangular({first, second});
+    CHECK(joined.volume == Approx(8. * .2).margin(1e-6));
+    CHECK(joined.contains(10.15, -.15, .1));
+
+    // Another bead printed in between implies a travel back to the corner.
+    const auto separate = export_rectangular({first, flat_path({{50, 0}, {60, 0}}), second});
+    CHECK(separate.volume == Approx((7.96 + 4.) * .2).margin(1e-6));
+    CHECK_FALSE(separate.contains(10.15, -.15, .1));
+}
+
+TEST_CASE("Rectangular object fusion keeps each object apart", "[step_toolpaths][rectangular]")
+{
+    TestDirectory folder;
+    const auto file = folder.path / "geometry.step";
+    const std::vector<StepBead> beads{
+        flat_path({{0, 0}, {10, 0}, {10, 10}, {0, 10}, {0, 0}}, .4, 1, .2, 1),
+        flat_path({{50, 0}, {60, 0}, {60, 10}}, .4, 1, .2, 2),
+        flat_path({{0, 0}, {10, 0}, {10, 10}, {0, 10}, {0, 0}}, .4, 2, .4, 1)};
+    std::string error;
+    const StepToolpathOptions options{StepToolpathGrouping::RectangularByObject, {"", "Alpha", "Beta"}};
+    REQUIRE(write_step(file, beads, {}, error, options));
+    REQUIRE(error.empty());
+    const StepReader reader(file);
+    TDF_LabelSequence groups;
+    REQUIRE(reader.tool->GetComponents(reader.roots.Value(1), groups));
+    REQUIRE(groups.Length() == 2);
+    const std::vector<std::pair<const char *, double>> expected{{"Alpha", 2 * 16. * .2}, {"Beta", 8. * .2}};
+    for (int i = 1; i <= 2; ++i) {
+        TDF_Label part;
+        Handle(TDataStd_Name) name;
+        REQUIRE(reader.tool->GetReferredShape(groups.Value(i), part));
+        REQUIRE(part.FindAttribute(TDataStd_Name::GetID(), name));
+        CHECK(name->Get().IsEqual(TCollection_ExtendedString(expected[i - 1].first)));
+        const auto shape = reader.tool->GetShape(groups.Value(i));
+        CHECK(solids(shape).size() == 1);
+        GProp_GProps properties;
+        BRepGProp::VolumeProperties(shape, properties);
+        CHECK(properties.Mass() == Approx(expected[i - 1].second).margin(1e-6));
+    }
+}
+
+// Known limitation: "Combine infill every n layers" prints infill twice as
+// high as the layer. The rectangular profile still uses the layer height.
+// Remove [!shouldfail] once the engine extrudes such segments over s.h.
+TEST_CASE("Rectangular profile keeps the full height of combined infill", "[step_toolpaths][rectangular][!shouldfail]")
+{
+    StepBead combined = flat_path({{0, 5}, {10, 5}}, .4, 2, .4);
+    combined.segments[0].height = .4;
+    const auto r = export_rectangular({flat_path({{0, 0}, {10, 0}}), combined});
+    CHECK(r.volume == Approx(10 * .4 * .2 + 10 * .4 * .4).margin(1e-6));
+    CHECK(r.contains(5, 5, .1));
 }

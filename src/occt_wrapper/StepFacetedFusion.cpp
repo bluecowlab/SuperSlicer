@@ -33,6 +33,9 @@ constexpr double PI = 3.14159265358979323846;
 struct Seg {
     double a, b, c, x, y, z, w, h;
     int bridge;
+    // The previous segment of the same layer ends where this one starts,
+    // with no travel in between: the rectangular profile joins both.
+    bool continues = false;
 };
 double snap(double v)
 {
@@ -252,7 +255,71 @@ struct Geometry {
     std::vector<Seg> flat_segments;
 };
 
+struct XY {
+    double x, y;
+};
+
+// Left normal of a segment scaled to half its width. The rectangle and the
+// joints use this same expression so that their shared corners coincide.
+XY half_width(const Seg &s)
+{
+    const double length = std::hypot(s.x - s.a, s.y - s.b);
+    if (!(length > 1e-6))
+        throw std::runtime_error("Zero length rectangular segment");
+    return {(s.b - s.y) * s.w / (2 * length), (s.x - s.a) * s.w / (2 * length)};
+}
+
+// Outer corner filling between two consecutive flat-ended rectangles that
+// meet at the start of q. Mitre the outer edges like a sliced contour and
+// clip the tip at twice the half width, as Clipper's jtMiter does.
+// The inner side is already covered by the overlapping rectangles.
+std::vector<XY> joint(const Seg &p, const Seg &q)
+{
+    constexpr double miter_limit = 2.;
+    const double l1 = std::hypot(p.x - p.a, p.y - p.b), l2 = std::hypot(q.x - q.a, q.y - q.b);
+    const XY d1{(p.x - p.a) / l1, (p.y - p.b) / l1}, d2{(q.x - q.a) / l2, (q.y - q.b) / l2};
+    const double turn = d1.x * d2.y - d1.y * d2.x;
+    // Collinear segments need no joint. A reversal has no defined outer side.
+    if (std::abs(turn) < 1e-9)
+        return {};
+    // A left turn opens on the right side, opposite to the left normal.
+    const double side = turn > 0 ? -1. : 1.;
+    const XY n1 = half_width(p), n2 = half_width(q);
+    const XY corner{q.a, q.b};
+    const XY a{p.x + side * n1.x, p.y + side * n1.y}, b{q.a + side * n2.x, q.b + side * n2.y};
+    // The outer region touches each rectangle along a single edge only. Once
+    // rounded to the grid, it could remain apart by a sliver. Reach instead
+    // into both rectangles, towards the inner side and behind their ends.
+    const double depth = .5 * std::min(1., std::min(l1, l2) / std::max(p.w, q.w));
+    const XY inner{corner.x - side * depth * (n1.x + n2.x), corner.y - side * depth * (n1.y + n2.y)};
+    // Bevel a change of width. The outer edges of a tapered bead do not offset
+    // a common contour, and their mitre could leave the part's outline.
+    if (std::abs(p.w - q.w) > 1e-6 * std::max(p.w, q.w))
+        return {inner, a, b};
+    // Intersect the extended outer edges: a + t d1 = b + u d2.
+    const double t = ((b.x - a.x) * d2.y - (b.y - a.y) * d2.x) / turn;
+    const double u = ((b.x - a.x) * d1.y - (b.y - a.y) * d1.x) / turn;
+    if (!(t >= 0 && u <= 0) || !std::isfinite(t))
+        return {inner, a, b};
+    const XY tip{a.x + t * d1.x, a.y + t * d1.y};
+    const double reach = std::hypot(tip.x - corner.x, tip.y - corner.y);
+    const double limit = miter_limit * std::max(p.w, q.w) / 2;
+    if (reach <= limit)
+        return {inner, a, tip, b};
+    // Cut the tip perpendicular to the bisector at the limit distance.
+    const XY axis{(tip.x - corner.x) / reach, (tip.y - corner.y) / reach};
+    const auto cut = [&](XY from) -> XY {
+        const double along = (from.x - corner.x) * axis.x + (from.y - corner.y) * axis.y;
+        if (along >= limit)
+            return from;
+        const double f = (limit - along) / (reach - along);
+        return {from.x + f * (tip.x - from.x), from.y + f * (tip.y - from.y)};
+    };
+    return {inner, a, cut(a), cut(b), b};
+}
+
 // Union the flat-ended rectangular footprints before creating any 3D faces.
+// Consecutive segments of a path are joined by mitred outer corners.
 // Use a 1 nm grid for XY booleans. Winding preserves holes in both stages.
 M extrude_layer(Geometry &layer, double height, const Meter &report)
 {
@@ -266,9 +333,21 @@ M extrude_layer(Geometry &layer, double height, const Meter &report)
     const auto point = [=](double x, double y) {
         return clip::IntPoint(std::llround(x * scale), std::llround(y * scale), 0);
     };
+    // Every footprint is counter-clockwise, so that NonZero filling unites them.
+    const auto add_joint = [&](clip::Clipper &target, const Seg &p, const Seg &q) {
+        clip::Path polygon;
+        for (const XY &v : joint(p, q))
+            polygon.push_back(point(v.x, v.y));
+        if (polygon.size() < 3)
+            return;
+        if (!clip::Orientation(polygon))
+            clip::ReversePath(polygon);
+        target.AddPath(polygon, clip::ptSubject, true); // Ignore a joint below the grid.
+    };
     clip::Clipper merge(clip::ioStrictlySimple);
     clip::Paths boundaries;
     constexpr size_t batch = 512;
+    size_t path_start = 0;
     for (size_t first = 0; first < segments.size(); first += batch) {
         report(0.7 * first / segments.size());
         clip::Clipper local(clip::ioStrictlySimple);
@@ -276,15 +355,20 @@ M extrude_layer(Geometry &layer, double height, const Meter &report)
             const Seg &s = segments[i];
             if (snap(s.c) != top || snap(s.z) != top)
                 throw std::runtime_error("Rectangular extrusion requires a horizontal layer");
-            const double length = std::hypot(s.x - s.a, s.y - s.b);
-            if (!(length > 1e-6))
-                throw std::runtime_error("Zero length rectangular segment");
-            const double dx = (s.b-s.y) * s.w / (2 * length);
-            const double dy = (s.x-s.a) * s.w / (2 * length);
+            const auto [dx, dy] = half_width(s);
             clip::Path rect{point(s.a-dx,s.b-dy), point(s.x-dx,s.y-dy),
                             point(s.x+dx,s.y+dy), point(s.a+dx,s.b+dy)};
             if (!local.AddPath(rect, clip::ptSubject, true))
                 throw std::runtime_error("Degenerate rectangular footprint");
+            if (s.continues && i > 0)
+                add_joint(local, segments[i - 1], s);
+            else
+                path_start = i;
+            // Close a loop which ends where its path started.
+            const bool last = i + 1 == segments.size() || !segments[i + 1].continues;
+            const Seg &head = segments[path_start];
+            if (last && i > path_start && std::hypot(s.x - head.a, s.y - head.b) < 1e-6)
+                add_joint(local, s, head);
             layer.witnesses.emplace_back((s.a+s.x)*.5, (s.b+s.y)*.5, (bottom+top)*.5);
         }
         boundaries.clear();
@@ -706,6 +790,7 @@ bool write_faceted_step(const std::filesystem::path &file, const std::vector<Ste
     std::string active;
     try {
         auto meter = begin(StepExportPhase::Build, 0, 1, "");
+        const Geometry *previous_layer = nullptr;
         for (size_t i = 0; i < beads.size(); ++i) {
             const auto &b = beads[i];
             auto &layer = layers[{b.object_id, b.layer_id}];
@@ -727,15 +812,21 @@ bool write_faceted_step(const std::filesystem::path &file, const std::vector<Ste
                     throw std::runtime_error("Invalid extrusion dimensions");
                 Seg s{start[0],   start[1],  start[2],   seg.end[0], seg.end[1],
                       seg.end[2], seg.width, seg.height, b.bridge};
-                if (rectangular)
+                if (rectangular) {
+                    // A bead continues its own path, or the previous bead of the
+                    // same layer when the role changes without any travel.
+                    const auto &path = layer.flat_segments;
+                    s.continues = j > 1 || (previous_layer == &layer && !path.empty() && path.back().x == s.a &&
+                                            path.back().y == s.b && path.back().z == s.c);
                     layer.flat_segments.push_back(s);
-                else {
+                } else {
                     layer.shapes.push_back(prism(s));
                     layer.witnesses.emplace_back((s.a + s.x) * .5, (s.b + s.y) * .5,
                                                  (s.c + s.z - (s.bridge ? s.w : s.h)) * .5);
                 }
                 start = seg.end;
             }
+            previous_layer = &layer;
         }
         size_t i = 0;
         std::pair<uint16_t,uint16_t> previous{};

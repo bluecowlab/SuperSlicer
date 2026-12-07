@@ -17,14 +17,15 @@ def verify(path, by_layer):
     box = shape.BoundBox
     for actual, expected in zip((box.XLength, box.YLength, box.ZLength), (39.866, 39.866, 3.1)):
         assert math.isclose(actual, expected, abs_tol=.001), box
-    # Independent reference: GEOS unary_union of the source XY rectangles
+    # Independent reference (docs/reference/rectangular_reference.py): GEOS
+    # union of the source XY rectangles and of their mitred or bevelled joints,
     # times the distance between consecutive print planes, summed over all layers.
-    assert math.isclose(shape.Volume, 4107.15908, abs_tol=.005), shape.Volume
+    assert math.isclose(shape.Volume, 4149.90815, abs_tol=.005), shape.Volume
     if by_layer:
         for i, solid in enumerate(solids):
             height = .30 if i == 0 else .20
             assert math.isclose(solid.BoundBox.ZLength, height, abs_tol=1e-5)
-        assert math.isclose(solids[10].Volume, 187.88162, abs_tol=.002)
+        assert math.isclose(solids[10].Volume, 188.48353, abs_tol=.002)
     honeycomb = solids[6] if by_layer else solids[0]
     assert honeycomb.isInside(FreeCAD.Vector(149, 125, 1.4), 1e-6, False)
     assert not honeycomb.isInside(FreeCAD.Vector(150, 125, 1.4), 1e-6, False)
