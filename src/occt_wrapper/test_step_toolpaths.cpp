@@ -602,12 +602,13 @@ struct RectangularExport
 };
 
 RectangularExport export_rectangular(const std::vector<StepBead> &beads,
-                                     StepToolpathGrouping mode = StepToolpathGrouping::RectangularByLayer)
+                                     StepToolpathGrouping mode = StepToolpathGrouping::RectangularByLayer,
+                                     bool equivalent_width = false)
 {
     TestDirectory folder;
     const auto file = folder.path / "geometry.step";
     std::string error;
-    const bool saved = write_step(file, beads, {}, error, {mode, {}});
+    const bool saved = write_step(file, beads, {}, error, {mode, {}, equivalent_width});
     INFO(error);
     REQUIRE(saved);
     RectangularExport result;
@@ -862,4 +863,51 @@ TEST_CASE("Rectangular object fusion writes each straight wall as one face", "[s
     // Each wall spans the three layers: 4 outer and 4 inner sides, a top and a bottom.
     CHECK(r.faces == 10);
     CHECK(r.holes == 2);
+}
+
+TEST_CASE("Equivalent rectangular width keeps the bead cross-section", "[step_toolpaths][rectangular]")
+{
+    constexpr double w = .45, h = .2, area = h * (w - h) + pi * h * h / 4, spacing = area / h;
+    SECTION("single bead")
+    {
+        const auto r = export_rectangular({flat_path({{0, 0}, {10, 0}}, w)}, StepToolpathGrouping::RectangularByLayer, true);
+        CHECK(r.volume == Approx(10 * area).margin(1e-6));
+        CHECK(r.ymax == Approx(spacing / 2).margin(1e-6));
+    }
+    SECTION("beads one spacing apart touch without overlap")
+    {
+        constexpr double x = 123.4567891, y = 78.9012345;
+        const auto r = export_rectangular({flat_path({{x, y}, {x + 10, y}}, w), flat_path({{x + 10, y + spacing}, {x, y + spacing}}, w)},
+                                          StepToolpathGrouping::RectangularByObject, true);
+        CHECK(r.bodies == 1);
+        CHECK(r.faces == 6);
+        CHECK(r.volume == Approx(2 * 10 * area).margin(1e-6));
+    }
+    SECTION("bridge")
+    {
+        StepBead bridge = flat_path({{0, 0}, {10, 0}}, .4, 2, .4);
+        bridge.bridge = true;
+        const auto r = export_rectangular({flat_path({{0, 0}, {10, 0}}, w), bridge}, StepToolpathGrouping::RectangularByLayer, true);
+        CHECK(r.volume == Approx(10 * area + 10 * pi * .4 * .4 / 4).margin(1e-6));
+    }
+}
+
+TEST_CASE("Equivalent rectangular widths close gaps below one micrometre", "[step_toolpaths][rectangular]")
+{
+    constexpr double w = .45, h = .2, spacing = w - h * (1 - pi / 4);
+    for (auto [gap, bodies] : std::vector<std::pair<double, size_t>>{{.3e-3, 1}, {5e-3, 2}}) {
+        INFO("gap " << gap);
+        const auto r = export_rectangular({flat_path({{0, 0}, {10, 0}}, w), flat_path({{0, spacing + gap}, {10, spacing + gap}}, w)},
+                                          StepToolpathGrouping::RectangularByObject, true);
+        CHECK(r.bodies == bodies);
+        CHECK(r.faces == 6 * bodies);
+        CHECK(r.volume == Approx(10 * (bodies == 1 ? 2 * spacing + gap : 2 * spacing) * h).margin(1e-6));
+    }
+    // Nominal widths keep the exact union, gaps included.
+    {
+        const auto r = export_rectangular({flat_path({{0, 0}, {10, 0}}), flat_path({{0, .4003}, {10, .4003}})},
+                                          StepToolpathGrouping::RectangularByObject);
+        CHECK(r.bodies == 2);
+        CHECK(r.volume == Approx(10 * .8 * .2).margin(1e-6));
+    }
 }

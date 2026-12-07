@@ -16182,6 +16182,15 @@ msgstr "Fusion par couche (section rectangulaire, hauteur de couche)"
 msgid "Fuse by object (rectangular profile, layer height)"
 msgstr "Fusion par objet (section rectangulaire, hauteur de couche)"
 
+msgid "Nominal extrusion width"
+msgstr "Largeur nominale d’extrusion"
+
+msgid "Equivalent width (same cross-section area as the rounded bead)"
+msgstr "Largeur équivalente (même aire de section que le cordon arrondi)"
+
+msgid "Choose the width of the rectangular sections."
+msgstr "Choisir la largeur des sections rectangulaires."
+
 msgid "Fuse into one part per object"
 msgstr "Une pièce par objet"
 

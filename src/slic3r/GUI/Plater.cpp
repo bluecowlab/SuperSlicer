@@ -8016,6 +8016,16 @@ void Plater::export_toolpaths_to_step()
         StepToolpathGrouping::RectangularByLayer, StepToolpathGrouping::RectangularByObject};
     StepToolpathOptions options;
     options.grouping = groupings[mode_dialog.GetSelection()];
+    if (rectangular_profile(options.grouping)) {
+        wxArrayString widths;
+        widths.Add(_L("Nominal extrusion width"));
+        widths.Add(_L("Equivalent width (same cross-section area as the rounded bead)"));
+        wxSingleChoiceDialog width_dialog(this, _L("Choose the width of the rectangular sections."), title, widths);
+        width_dialog.SetSelection(0);
+        if (width_dialog.ShowModal() != wxID_OK)
+            return;
+        options.equivalent_width = width_dialog.GetSelection() == 1;
+    }
     const bool by_object = options.grouping == StepToolpathGrouping::GroupByObject ||
                            fuse_by_object(options.grouping);
 

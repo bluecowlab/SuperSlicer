@@ -57,12 +57,14 @@ int main(int argc, char **argv)
         StepToolpathOptions options{StepToolpathGrouping::FuseByObject,result.object_names};
         if (argc == 4) {
             const std::string mode(argv[3]);
-            if (mode == "rect-object")
+            if (mode.rfind("rect-object", 0) == 0)
                 options.grouping = StepToolpathGrouping::RectangularByObject;
-            else if (mode == "rect-layer")
+            else if (mode.rfind("rect-layer", 0) == 0)
                 options.grouping = StepToolpathGrouping::RectangularByLayer;
             else
                 throw std::invalid_argument("Unknown profile");
+            // A "-eq" suffix sizes the rectangles to the bead cross-section.
+            options.equivalent_width = mode.size() > 3 && mode.compare(mode.size() - 3, 3, "-eq") == 0;
         }
         if(!store_toolpaths_step(argv[2],beads,options,progress,&warnings) || !warnings.empty())
             throw std::runtime_error("Full fusion failed: "+warnings);
