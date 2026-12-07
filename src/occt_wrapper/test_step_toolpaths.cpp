@@ -591,9 +591,13 @@ struct RectangularExport
     size_t faces = 0;
     size_t holes = 0; // Inner wires of planar faces
 
+    // Classify each solid alone: the solids of separate layers may overlap.
     bool contains(double x, double y, double z) const
     {
-        return BRepClass3d_SolidClassifier(shape, gp_Pnt(x, y, z), 1e-7).State() == TopAbs_IN;
+        for (TopExp_Explorer solid(shape, TopAbs_SOLID); solid.More(); solid.Next())
+            if (BRepClass3d_SolidClassifier(solid.Current(), gp_Pnt(x, y, z), 1e-7).State() == TopAbs_IN)
+                return true;
+        return false;
     }
 };
 
@@ -790,16 +794,62 @@ TEST_CASE("Rectangular object fusion keeps each object apart", "[step_toolpaths]
     }
 }
 
-// Known limitation: "Combine infill every n layers" prints infill twice as
-// high as the layer. The rectangular profile still uses the layer height.
-// Remove [!shouldfail] once the engine extrudes such segments over s.h.
-TEST_CASE("Rectangular profile keeps the full height of combined infill", "[step_toolpaths][rectangular][!shouldfail]")
+// "Combine infill every n layers" prints infill twice as high as the layer.
+TEST_CASE("Rectangular profile keeps the full height of combined infill", "[step_toolpaths][rectangular]")
 {
-    StepBead combined = flat_path({{0, 5}, {10, 5}}, .4, 2, .4);
-    combined.segments[0].height = .4;
-    const auto r = export_rectangular({flat_path({{0, 0}, {10, 0}}), combined});
-    CHECK(r.volume == Approx(10 * .4 * .2 + 10 * .4 * .4).margin(1e-6));
-    CHECK(r.contains(5, 5, .1));
+    StepBead combined = flat_path({{0, 5}, {10, 5}, {10, 6}}, .4, 2, .4);
+    for (auto &segment : combined.segments)
+        segment.height = .4;
+    // The perimeter of layer 1 lies under the start of the combined infill.
+    const std::vector<StepBead> beads{flat_path({{0, 5}, {5, 5}}), combined, flat_path({{0, 0}, {10, 0}}, .4, 2, .4)};
+    // Layer 2: 10.2 x .4 mm (mitre included) and .4 x .8 over .2 mm, plus the
+    // same footprint again from 0 to .2 mm, under the combined infill only.
+    const double combined_area = 10.2 * .4 + .4 * .8, layer2 = combined_area * .2 + 10 * .4 * .2;
+    const auto by_layer = export_rectangular(beads);
+    CHECK(by_layer.bodies == 3);
+    CHECK(by_layer.volume == Approx(5 * .4 * .2 + layer2 + combined_area * .2).margin(1e-6));
+    CHECK(by_layer.contains(8, 5, .1));
+    CHECK(by_layer.contains(10.1, 5.5, .1));
+    CHECK_FALSE(by_layer.contains(5, 0, .1));
+    // The object counts the overlap with the perimeter of layer 1 only once.
+    const auto by_object = export_rectangular(beads, StepToolpathGrouping::RectangularByObject);
+    CHECK(by_object.bodies == 2);
+    CHECK(by_object.volume == Approx(layer2 + combined_area * .2).margin(1e-6));
+}
+
+TEST_CASE("Rectangular layers of several objects carry the object name", "[step_toolpaths][rectangular]")
+{
+    TestDirectory folder;
+    const auto file = folder.path / "geometry.step";
+    const std::vector<StepBead> beads{flat_path({{0, 0}, {10, 0}}, .4, 1, .2, 1),
+                                      flat_path({{50, 0}, {60, 0}}, .4, 1, .2, 2)};
+    std::string error;
+    REQUIRE(write_step(file, beads, {}, error, {StepToolpathGrouping::RectangularByLayer, {"", "Alpha", "Beta"}}));
+    const StepReader reader(file);
+    TDF_LabelSequence groups;
+    REQUIRE(reader.tool->GetComponents(reader.roots.Value(1), groups));
+    REQUIRE(groups.Length() == 2);
+    const char *expected[] = {"Alpha - Layer 1", "Beta - Layer 1"};
+    for (int i = 1; i <= 2; ++i) {
+        TDF_Label part;
+        Handle(TDataStd_Name) name;
+        REQUIRE(reader.tool->GetReferredShape(groups.Value(i), part));
+        REQUIRE(part.FindAttribute(TDataStd_Name::GetID(), name));
+        CHECK(name->Get().IsEqual(TCollection_ExtendedString(expected[i - 1])));
+    }
+}
+
+TEST_CASE("Rectangular profile explains a non-planar layer", "[step_toolpaths][rectangular]")
+{
+    TestDirectory folder;
+    StepBead ramp = flat_path({{0, 0}, {10, 0}});
+    ramp.segments.front().end[2] = .25;
+    std::string error;
+    CHECK_FALSE(write_step(folder.path / "geometry.step", {ramp}, {}, error, {StepToolpathGrouping::RectangularByLayer, {}}));
+    INFO(error);
+    CHECK(error.find("Layer 1") != std::string::npos);
+    CHECK(error.find("horizontal toolpaths") != std::string::npos);
+    CHECK(error.find("spiral vase") != std::string::npos);
 }
 
 TEST_CASE("Rectangular object fusion writes each straight wall as one face", "[step_toolpaths][rectangular]")

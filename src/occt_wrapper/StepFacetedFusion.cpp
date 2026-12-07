@@ -299,7 +299,8 @@ std::vector<Panel> panels(const manifold::MeshGL64 &m, const std::function<void(
 
 // Evaluate the expensive Boolean on a cancellable context. The caller alone
 // interacts with the progress dialog. Never replace a failed union by inputs.
-M unite(const std::vector<M> &parts, const Meter &report)
+// Simplification may collapse edges shorter than the tolerance.
+M unite(const std::vector<M> &parts, const Meter &report, double tolerance = 1e-5)
 {
     if (parts.size() == 1) {
         report(1);
@@ -315,7 +316,7 @@ M unite(const std::vector<M> &parts, const Meter &report)
         M u = M::BatchBoolean(parts, manifold::OpType::Add).WithContext(context);
         if (u.Status() != M::Error::NoError)
             throw std::runtime_error("STEP Boolean failed");
-        return u.AsOriginal().Simplify(1e-5);
+        return u.AsOriginal().Simplify(tolerance);
     });
     try {
         while (task.wait_for(std::chrono::milliseconds(80)) != std::future_status::ready)
@@ -350,6 +351,7 @@ struct Geometry {
     std::vector<M> shapes;
     std::vector<V> witnesses;
     std::vector<Seg> flat_segments;
+    std::vector<std::pair<double, double>> bands; // Z intervals of the rectangular slabs
 };
 
 struct XY {
@@ -415,23 +417,22 @@ std::vector<XY> joint(const Seg &p, const Seg &q)
     return {inner, a, cut(a), cut(b), b};
 }
 
-// Union the flat-ended rectangular footprints before creating any 3D faces.
-// Consecutive segments of a path are joined by mitred outer corners.
-// Use a 1 nm grid for XY booleans. Winding preserves holes in both stages.
-M extrude_layer(Geometry &layer, double height, const Meter &report)
+namespace clip = ClipperLib_Z;
+constexpr double clip_scale = 1e6; // integer units per mm: a 1 nm grid
+
+// Union of the flat-ended rectangular footprints of the selected segments.
+// Consecutive selected segments of a path are joined by mitred outer corners.
+// Winding preserves the holes between beads.
+clip::Paths footprint(const std::vector<Seg> &segments, const std::vector<bool> &selected, const Meter &report)
 {
-    namespace clip = ClipperLib_Z;
-    constexpr double scale = 1e6; // integer units per mm
-    const auto &segments = layer.flat_segments;
-    const double top = snap(segments.front().z);
-    const double bottom = snap(top - height);
-    if (!(top > bottom))
-        throw std::runtime_error("Invalid rectangular layer height");
-    const auto point = [=](double x, double y) {
-        return clip::IntPoint(std::llround(x * scale), std::llround(y * scale), 0);
+    const auto point = [](double x, double y) {
+        return clip::IntPoint(std::llround(x * clip_scale), std::llround(y * clip_scale), 0);
     };
+    clip::Clipper merge(clip::ioStrictlySimple), local(clip::ioStrictlySimple);
+    clip::Paths boundaries;
+    size_t pending = 0, batches = 0;
     // Every footprint is counter-clockwise, so that NonZero filling unites them.
-    const auto add_joint = [&](clip::Clipper &target, const Seg &p, const Seg &q) {
+    const auto add_joint = [&](const Seg &p, const Seg &q) {
         clip::Path polygon;
         for (const XY &v : joint(p, q))
             polygon.push_back(point(v.x, v.y));
@@ -439,63 +440,128 @@ M extrude_layer(Geometry &layer, double height, const Meter &report)
             return;
         if (!clip::Orientation(polygon))
             clip::ReversePath(polygon);
-        target.AddPath(polygon, clip::ptSubject, true); // Ignore a joint below the grid.
+        local.AddPath(polygon, clip::ptSubject, true); // Ignore a joint below the grid.
     };
-    clip::Clipper merge(clip::ioStrictlySimple);
-    clip::Paths boundaries;
-    constexpr size_t batch = 512;
-    size_t path_start = 0;
-    for (size_t first = 0; first < segments.size(); first += batch) {
-        report(0.7 * first / segments.size());
-        clip::Clipper local(clip::ioStrictlySimple);
-        for (size_t i = first; i < std::min(first + batch, segments.size()); ++i) {
-            const Seg &s = segments[i];
-            if (snap(s.c) != top || snap(s.z) != top)
-                throw std::runtime_error("Rectangular extrusion requires a horizontal layer");
-            const auto [dx, dy] = half_width(s);
-            clip::Path rect{point(s.a-dx,s.b-dy), point(s.x-dx,s.y-dy),
-                            point(s.x+dx,s.y+dy), point(s.a+dx,s.b+dy)};
-            if (!local.AddPath(rect, clip::ptSubject, true))
-                throw std::runtime_error("Degenerate rectangular footprint");
-            if (s.continues && i > 0)
-                add_joint(local, segments[i - 1], s);
-            else
-                path_start = i;
-            // Close a loop which ends where its path started.
-            const bool last = i + 1 == segments.size() || !segments[i + 1].continues;
-            const Seg &head = segments[path_start];
-            if (last && i > path_start && std::hypot(s.x - head.a, s.y - head.b) < 1e-6)
-                add_joint(local, s, head);
-            layer.witnesses.emplace_back((s.a+s.x)*.5, (s.b+s.y)*.5, (bottom+top)*.5);
-        }
+    // Unite batches of 512 segments, then the batch outlines.
+    const auto flush = [&] {
         boundaries.clear();
         if (!local.Execute(clip::ctUnion, boundaries, clip::pftNonZero, clip::pftNonZero))
             throw std::runtime_error("Rectangular footprint union failed");
-        if (segments.size() > batch)
-            merge.AddPaths(boundaries, clip::ptSubject, true);
+        local.Clear();
+        merge.AddPaths(boundaries, clip::ptSubject, true);
+        pending = 0;
+        ++batches;
+    };
+    size_t path_start = 0;
+    for (size_t i = 0; i < segments.size(); ++i) {
+        const Seg &s = segments[i];
+        if (!s.continues)
+            path_start = i;
+        if (!selected[i])
+            continue;
+        if (i % 512 == 0)
+            report(double(i) / segments.size());
+        const auto [dx, dy] = half_width(s);
+        clip::Path rect{point(s.a - dx, s.b - dy), point(s.x - dx, s.y - dy),
+                        point(s.x + dx, s.y + dy), point(s.a + dx, s.b + dy)};
+        if (!local.AddPath(rect, clip::ptSubject, true))
+            throw std::runtime_error("Degenerate rectangular footprint");
+        if (s.continues && selected[i - 1])
+            add_joint(segments[i - 1], s);
+        // Close a loop which ends where its path started.
+        const bool last = i + 1 == segments.size() || !segments[i + 1].continues;
+        const Seg &head = segments[path_start];
+        if (last && i > path_start && selected[path_start] && std::hypot(s.x - head.a, s.y - head.b) < 1e-6)
+            add_joint(s, head);
+        if (++pending == 512)
+            flush();
     }
-    report(.75);
-    if (segments.size() > batch) {
+    if (pending)
+        flush();
+    if (batches > 1) {
         boundaries.clear();
         if (!merge.Execute(clip::ctUnion, boundaries, clip::pftNonZero, clip::pftNonZero))
             throw std::runtime_error("Rectangular layer union failed");
     }
+    report(1);
+    return boundaries;
+}
+
+// Vertical prism over a footprint, checked against its area times height.
+M slab(const clip::Paths &boundaries, double bottom, double top)
+{
     manifold::Polygons contours;
     double area = 0.;
     for (const auto &boundary : boundaries) {
         auto &contour = contours.emplace_back();
         contour.reserve(boundary.size());
         for (const auto &p : boundary)
-            contour.emplace_back(p.x()/scale, p.y()/scale);
-        area += clip::Area(boundary) / (scale * scale);
+            contour.emplace_back(p.x() / clip_scale, p.y() / clip_scale);
+        area += clip::Area(boundary) / (clip_scale * clip_scale);
+    }
+    auto solid = M::Extrude(contours, top - bottom).Translate({0., 0., bottom});
+    solid = solid.AsOriginal().Simplify(1e-6).SetTolerance(1e-6);
+    const double expected = area * (top - bottom);
+    if (!(expected > 0) || solid.Status() != M::Error::NoError || !std::isfinite(solid.Volume()) ||
+        std::abs(solid.Volume() - expected) > std::max(1e-9, expected * 1e-6))
+        throw std::runtime_error("Extruded volume differs from layer area times height");
+    return solid;
+}
+
+// Z interval of one extruded slab.
+using Band = std::pair<double, double>;
+
+// Extrude a layer between its print plane and the given height below it.
+// A segment taller than the layer, such as infill combined over several
+// layers, extends further down to its own height in additional slabs.
+M extrude_layer(Geometry &layer, double height, std::vector<Band> &bands, const Meter &report)
+{
+    const auto &segments = layer.flat_segments;
+    const double top = snap(segments.front().z);
+    const double bottom = snap(top - height);
+    if (!(top > bottom))
+        throw std::runtime_error("Invalid rectangular layer height");
+    std::vector<double> floors; // Bottom of each segment below the layer
+    for (const Seg &s : segments) {
+        if (snap(s.c) != top || snap(s.z) != top) {
+            std::ostringstream message;
+            message << "The rectangular profile requires horizontal toolpaths, but a segment of this layer goes from Z = "
+                    << s.c << " to Z = " << s.z << " mm. Choose a mode with curved profiles for spiral vase or "
+                       "non-planar prints";
+            throw std::runtime_error(message.str());
+        }
+        const double floor = snap(top - s.h);
+        if (!s.bridge && floor < bottom - 1e-4 && floor >= 0.)
+            floors.push_back(floor);
+        layer.witnesses.emplace_back((s.a + s.x) * .5, (s.b + s.y) * .5, (bottom + top) * .5);
+    }
+    std::sort(floors.begin(), floors.end(), std::greater<>());
+    floors.erase(std::unique(floors.begin(), floors.end()), floors.end());
+    const double share = .8 / (1 + floors.size());
+    std::vector<M> slabs{slab(footprint(segments, std::vector<bool>(segments.size(), true),
+                                        [&](double f) { report(share * f); }),
+                              bottom, top)};
+    bands.assign(1, {bottom, top});
+    // Each slab below the layer holds every segment reaching down through it.
+    double ceiling = bottom;
+    for (size_t k = 0; k < floors.size(); ++k) {
+        std::vector<bool> selected(segments.size());
+        for (size_t i = 0; i < segments.size(); ++i)
+            selected[i] = !segments[i].bridge && snap(top - segments[i].h) <= floors[k];
+        slabs.push_back(slab(footprint(segments, selected, [&](double f) { report(share * (k + 1 + f)); }),
+                             floors[k], ceiling));
+        bands.push_back({floors[k], ceiling});
+        ceiling = floors[k];
     }
     report(.85);
-    auto solid = M::Extrude(contours, top-bottom).Translate({0.,0.,bottom});
-    solid = solid.AsOriginal().Simplify(1e-6).SetTolerance(1e-6);
-    const double expected = area * (top-bottom);
-    if (!(expected > 0) || solid.Status() != M::Error::NoError ||
-        !std::isfinite(solid.Volume()) || std::abs(solid.Volume()-expected) > std::max(1e-9, expected*1e-6))
-        throw std::runtime_error("Extruded volume differs from layer area times height");
+    double expected = 0.;
+    for (const auto &part : slabs)
+        expected += part.Volume();
+    M solid = slabs.size() == 1 ? slabs.front()
+                                : M::BatchBoolean(slabs, manifold::OpType::Add).AsOriginal().Simplify(1e-6);
+    // The slabs only touch: their union must keep all of their volume.
+    if (solid.Status() != M::Error::NoError || std::abs(solid.Volume() - expected) > expected * 1e-6)
+        throw std::runtime_error("Rectangular layer lost material when joining its slabs");
     report(1);
     return solid;
 }
@@ -888,11 +954,21 @@ bool write_faceted_step(const std::filesystem::path &file, const std::vector<Ste
     std::string active;
     try {
         auto meter = begin(StepExportPhase::Build, 0, 1, "");
+        const auto object_name = [&](uint16_t id) {
+            return id > 0 && id < options.object_names.size() && !options.object_names[id].empty()
+                       ? options.object_names[id]
+                       : "Object " + std::to_string(id ? id : 1);
+        };
+        // Layers of several objects carry the object name to stay distinct.
+        const bool several_objects = std::any_of(beads.begin(), beads.end(), [&](const StepBead &b) {
+            return b.object_id != beads.front().object_id;
+        });
         const Geometry *previous_layer = nullptr;
         for (size_t i = 0; i < beads.size(); ++i) {
             const auto &b = beads[i];
             auto &layer = layers[{b.object_id, b.layer_id}];
-            layer.name = "Layer " + std::to_string(b.layer_id);
+            layer.name = (several_objects && !by_object ? object_name(b.object_id) + " - " : std::string()) +
+                         "Layer " + std::to_string(b.layer_id);
             active = layer.name + ", bead " + std::to_string(i + 1);
             auto start = b.start;
             if (b.segments.empty())
@@ -954,7 +1030,7 @@ bool write_faceted_step(const std::filesystem::path &file, const std::vector<Ste
                             throw std::runtime_error("Missing layer height for isolated bridge layer");
                     }
                 }
-                result = extrude_layer(g, height, meter);
+                result = extrude_layer(g, height, g.bands, meter);
                 previous = entry.first;
                 previous_top = top;
                 g.flat_segments.clear();
@@ -964,11 +1040,10 @@ bool write_faceted_step(const std::filesystem::path &file, const std::vector<Ste
             if (by_object) {
                 auto id = entry.first.first;
                 auto &o = objects[id];
-                o.name = id > 0 && id < options.object_names.size() && !options.object_names[id].empty()
-                             ? options.object_names[id]
-                             : "Object " + std::to_string(id ? id : 1);
+                o.name = object_name(id);
                 o.shapes.push_back(std::move(result));
                 o.witnesses.insert(o.witnesses.end(), g.witnesses.begin(), g.witnesses.end());
+                o.bands.insert(o.bands.end(), g.bands.begin(), g.bands.end());
             } else {
                 g.shapes.push_back(std::move(result));
                 results.push_back(std::move(g));
@@ -980,9 +1055,12 @@ bool write_faceted_step(const std::filesystem::path &file, const std::vector<Ste
             auto &g = entry.second;
             active = g.name;
             meter = begin(StepExportPhase::FuseObjects, i++, objects.size(), active);
+            double layers_volume = 0.;
+            for (const auto &part : g.shapes)
+                layers_volume += part.Volume();
             // The inexpensive disjoint batches run first. Reserve most of
             // the estimate for the last, much larger intersections.
-            g.shapes = {unite(g.shapes, [&](double f) { meter(std::pow(f, 16)); })};
+            g.shapes = {unite(g.shapes, [&](double f) { meter(std::pow(f, 16)); }, rectangular ? 1e-6 : 1e-5)};
             if (rectangular) {
                 // Preserve topology when separate walls meet at a point.
                 // Collapse sub-grid intersection edges on each shell.
@@ -994,6 +1072,20 @@ bool write_faceted_step(const std::filesystem::path &file, const std::vector<Ste
                     std::abs(clean.Volume()-g.shapes.front().Volume()) > clean.Volume()*1e-6)
                     throw std::runtime_error("Invalid rectangular interface after vertex snapping");
                 g.shapes.front() = std::move(clean);
+                // Stacked slabs only touch each other: then the object keeps
+                // exactly the volume of its layers. A Boolean which drops
+                // material, even a whole layer, cannot pass this check.
+                std::sort(g.bands.begin(), g.bands.end());
+                bool stacked = true;
+                for (size_t k = 1; k < g.bands.size(); ++k)
+                    stacked = stacked && g.bands[k].first >= g.bands[k - 1].second - 1e-9;
+                const double volume = g.shapes.front().Volume();
+                if (stacked && std::abs(volume - layers_volume) > layers_volume * 1e-6) {
+                    std::ostringstream message;
+                    message << std::setprecision(10) << "The object union kept " << volume << " of the "
+                            << layers_volume << " mm3 of its stacked layers";
+                    throw std::runtime_error(message.str());
+                }
             }
             results.push_back(std::move(g));
         }
