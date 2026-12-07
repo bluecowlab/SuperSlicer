@@ -28,7 +28,9 @@
 #include <vector>
 #include <string>
 #include <regex>
-#include <future>
+#include <atomic>
+#include <numeric>
+#include <set>
 #include <utility>
 #include <boost/algorithm/string.hpp>
 #include <boost/nowide/cstdio.hpp>
@@ -45,6 +47,7 @@
 #include <wx/statbox.h>
 #include <wx/statbmp.h>
 #include <wx/filedlg.h>
+#include <wx/choicdlg.h>
 #include <wx/dnd.h>
 #include <wx/progdlg.h>
 #include <wx/wupdlock.h>
@@ -90,6 +93,13 @@
 #include "3DScene.hpp"
 #include "BackgroundSlicingProcess.hpp"
 #include "Camera.hpp"
+#ifdef SLIC3R_ENABLE_FORMAT_STEP
+#include "libslic3r/Format/STEP.hpp"
+#ifdef SLIC3R_ENABLE_FORMAT_STEP
+#include "StepExportDialog.hpp"
+#endif
+#include "libslic3r/GCode/ToolpathBeads.hpp"
+#endif
 #include "ConfigWizard.hpp"
 #include "FileArchiveDialog.hpp"
 #include "GLCanvas3D.hpp"
@@ -7974,6 +7984,100 @@ void Plater::export_toolpaths_to_obj() const
     p->preview->get_canvas3d()->export_toolpaths_to_obj(into_u8(path).c_str());
 }
 
+#ifdef SLIC3R_ENABLE_FORMAT_STEP
+bool Plater::can_export_toolpaths_to_step() const
+{
+    return printer_technology() == ptFFF && !p->background_process.running() &&
+        !p->background_process_timer.IsRunning() && p->fff_print.finished() &&
+        std::any_of(p->gcode_result.moves.begin(), p->gcode_result.moves.end(), [](const auto &move) {
+            return move.type == EMoveType::Extrude && is_toolpath_bead_role(move.extrusion_role);
+        });
+}
+
+void Plater::export_toolpaths_to_step()
+{
+    if (!can_export_toolpaths_to_step())
+        return;
+    const unsigned int result_id = p->gcode_result.id;
+    const wxString title = _L("Export extrusion toolpaths as STEP");
+    wxArrayString modes;
+    modes.Add(_L("Separate segments"));
+    modes.Add(_L("Fuse by layer (faceted profiles, 0.01 mm)"));
+    modes.Add(_L("Group by object (separate solids)"));
+    modes.Add(_L("Fuse by object (faceted profiles, 0.01 mm)"));
+    modes.Add(_L("Fuse by layer (rectangular profile, layer height)"));
+    modes.Add(_L("Fuse by object (rectangular profile, layer height)"));
+    wxSingleChoiceDialog mode_dialog(this, _L("Choose how to group the STEP geometry."), title, modes);
+    mode_dialog.SetSelection(0);
+    if (mode_dialog.ShowModal() != wxID_OK || !can_export_toolpaths_to_step() || p->gcode_result.id != result_id)
+        return;
+    const std::array groupings{StepToolpathGrouping::SeparateSegments,
+        StepToolpathGrouping::FuseByLayer, StepToolpathGrouping::GroupByObject, StepToolpathGrouping::FuseByObject,
+        StepToolpathGrouping::RectangularByLayer, StepToolpathGrouping::RectangularByObject};
+    StepToolpathOptions options;
+    options.grouping = groupings[mode_dialog.GetSelection()];
+    const bool by_object = options.grouping == StepToolpathGrouping::GroupByObject ||
+                           fuse_by_object(options.grouping);
+
+    const auto &objects = p->fff_print.objects();
+    const size_t instances = std::accumulate(objects.begin(), objects.end(), size_t{0},
+        [](size_t count, const PrintObject *object) { return count + object->instances().size(); });
+
+    std::optional<uint16_t> selected;
+    bool all_objects = false;
+    if (instances > 1) {
+        std::set<uint16_t> ids;
+        for (const auto &move : p->gcode_result.moves)
+            if (move.type == EMoveType::Extrude && is_toolpath_bead_role(move.extrusion_role))
+                ids.insert(move.object_id);
+        const auto &names = p->gcode_result.object_names;
+        if (ids.count(0) || ids.size() != instances || *ids.rbegin() >= names.size()) {
+            show_error(this, _L("The sliced toolpaths do not uniquely identify each part. Enable OctoPrint object labels and slice again, or slice the part by itself."));
+            return;
+        }
+        wxArrayString choices;
+        if (by_object)
+            choices.Add(_L("All sliced objects"));
+        for (uint16_t id : ids)
+            choices.Add(from_u8(names[id]));
+        wxSingleChoiceDialog dialog(this, _L("Select the sliced part to export."), title, choices);
+        dialog.SetSelection(0);
+        if (dialog.ShowModal() != wxID_OK)
+            return;
+        const int selection = dialog.GetSelection();
+        all_objects = by_object && selection == 0;
+        if (!all_objects)
+            selected = *std::next(ids.begin(), selection - (by_object ? 1 : 0));
+    }
+
+    wxFileDialog save(this, title, wxEmptyString, "toolpaths.step", _L("STEP files (*.step;*.stp)") +
+        "|*.step;*.stp", wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
+    if (save.ShowModal() != wxID_OK || !can_export_toolpaths_to_step() || p->gcode_result.id != result_id)
+        return;
+    const std::string filename = into_u8(save.GetPath());
+
+    try {
+        const auto &result = p->gcode_result;
+        auto beads = all_objects ? extract_labeled_toolpath_beads(result) : extract_toolpath_beads(result, selected);
+        if (beads.empty()) {
+            show_error(this, _L("The selected part has no extrusion toolpaths to export."));
+            return;
+        }
+        if (by_object)
+            options.object_names = result.object_names;
+        std::string unfused_groups;
+        run_step_export(this, title, save.GetPath(), options.grouping, [&](const StepExportProgress &progress) {
+            return store_toolpaths_step(filename, beads, options, progress, &unfused_groups);
+        });
+        if (!unfused_groups.empty())
+            wxMessageBox(_L("STEP saved. The following objects contain disconnected solids (count in parentheses).") +
+                "\n" + from_u8(unfused_groups), title, wxOK | wxICON_WARNING, this);
+    } catch (const std::exception &error) {
+        show_error(this, _L("Could not export extrusion toolpaths as STEP.") + "\n" + from_u8(error.what()));
+    }
+}
+#endif
+
 void Plater::reslice()
 {
     // There is "invalid data" button instead "slice now"
@@ -8030,7 +8134,7 @@ void Plater::reslice()
         clean_gcode_toolpaths = false;
 
     if (clean_gcode_toolpaths)
-        reset_gcode_toolpaths();
+        p->preview->reset_gcode_toolpaths();
 
     p->preview->reload_print(!clean_gcode_toolpaths);
 }

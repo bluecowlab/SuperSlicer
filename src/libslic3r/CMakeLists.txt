@@ -212,6 +212,8 @@ set(SLIC3R_SOURCES
     GCode/WipeTowerIntegration.hpp
     GCode/GCodeProcessor.cpp
     GCode/GCodeProcessor.hpp
+    GCode/ToolpathBeads.cpp
+    GCode/ToolpathBeads.hpp
     GCode/AvoidCrossingPerimeters.cpp
     GCode/AvoidCrossingPerimeters.hpp
     GCode/Travels.cpp
@@ -631,7 +633,11 @@ target_link_libraries(libslic3r
 	quickdigest5
     )
 
-if (APPLE)
+if (SLIC3R_ENABLE_FORMAT_STEP)
+    set_source_files_properties(Format/STEP.cpp PROPERTIES COMPILE_DEFINITIONS SLIC3R_ENABLE_FORMAT_STEP)
+endif()
+
+if (APPLE AND SLIC3R_ENABLE_FORMAT_STEP)
     # TODO: we need to fix notarization with the separate shared library
     target_link_libraries(libslic3r OCCTWrapper)
 endif ()

@@ -12,6 +12,10 @@
 #include <utility>
 #include <optional>
 
+#ifdef SLIC3R_ENABLE_FORMAT_STEP
+#include "occt_wrapper/StepToolpaths.hpp"
+#endif
+
 namespace Slic3r {
 
 class Model;
@@ -23,6 +27,13 @@ class Model;
 // * first value is linear deflection
 // * second value is angle deflection
 extern bool load_step(const char *path_str, Model *model /*LMBBS:, ImportStepProgressFn proFn = nullptr*/, std::optional<std::pair<double, double>> deflections = std::nullopt);
+
+#ifdef SLIC3R_ENABLE_FORMAT_STEP
+struct ToolpathBead;
+bool store_toolpaths_step(const std::string &filename, const std::vector<ToolpathBead> &beads,
+                          const StepToolpathOptions &options,
+                          const StepExportProgress &progress = {}, std::string *unfused_groups = nullptr);
+#endif
 
 }; // namespace Slic3r
 

@@ -1413,8 +1413,16 @@ void GCodeGenerator::do_export(Print* print, const char* path, GCodeProcessorRes
     // Does the file exist? If so, we hope that it is still valid.
     {
         PrintStateBase::StateWithTimeStamp state = print->step_state_with_timestamp(psGCodeExport);
-        if (! state.enabled || (state.is_done() && boost::filesystem::exists(boost::filesystem::path(path))))
+        if (!state.enabled)
             return;
+        if (state.is_done() && boost::filesystem::exists(boost::filesystem::path(path))) {
+            // A cached file can outlive the in-memory preview.
+            if (result != nullptr && result->moves.empty()) {
+                m_processor.process_file(path, [print]() { print->throw_if_canceled(); });
+                *result = m_processor.extract_result();
+            }
+            return;
+        }
     }
     
     // Enabled and either not done, or marked as done while the output file is missing.

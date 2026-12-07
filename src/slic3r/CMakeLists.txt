@@ -406,6 +406,11 @@ if (MSVC)
         )
 endif ()
 
+if (SLIC3R_ENABLE_FORMAT_STEP)
+    list(APPEND SLIC3R_GUI_SOURCES GUI/StepExportDialog.cpp GUI/StepExportDialog.hpp)
+    set_source_files_properties(GUI/MainFrame.cpp GUI/Plater.cpp PROPERTIES COMPILE_DEFINITIONS SLIC3R_ENABLE_FORMAT_STEP)
+endif()
+
 add_library(libslic3r_gui STATIC ${SLIC3R_GUI_SOURCES})
 target_compile_definitions(libslic3r_gui PRIVATE $<$<BOOL:${SLIC3R_ALPHA}>:SLIC3R_ALPHA>)
 

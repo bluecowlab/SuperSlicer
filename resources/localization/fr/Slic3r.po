@@ -16130,3 +16130,115 @@ msgstr ""
 
 msgid "°C"
 msgstr "°C"
+
+msgid "Export Extrusion Toolpaths as STEP"
+msgstr "Exporter les cordons en STEP"
+
+msgid "Export extrusion toolpaths as STEP"
+msgstr "Exporter les cordons en STEP"
+
+msgid "Export the selected part's extrusion solids as STEP"
+msgstr "Exporter en STEP les solides des cordons de la pièce sélectionnée"
+
+msgid "The sliced toolpaths do not uniquely identify each part. Enable OctoPrint object labels and slice again, or slice the part by itself."
+msgstr "Les trajectoires ne permettent pas d’identifier chaque pièce. Activez les étiquettes d’objet OctoPrint et relancez le tranchage, ou tranchez la pièce seule."
+
+msgid "Select the sliced part to export."
+msgstr "Sélectionnez la pièce tranchée à exporter."
+
+msgid "STEP files (*.step;*.stp)"
+msgstr "Fichiers STEP (*.step;*.stp)"
+
+msgid "The selected part has no extrusion toolpaths to export."
+msgstr "La pièce sélectionnée ne contient aucun cordon à exporter."
+
+msgid "Building extrusion solids…"
+msgstr "Création des solides des cordons…"
+
+msgid "Building and writing extrusion solids…"
+msgstr "Création et écriture des solides des cordons…"
+
+msgid "Could not export extrusion toolpaths as STEP."
+msgstr "Impossible d’exporter les cordons en STEP."
+
+msgid "Separate segments"
+msgstr "Segments séparés"
+
+msgid "Fuse by layer (faceted profiles, 0.01 mm)"
+msgstr "Fusion par couche (profils à facettes, 0,01 mm)"
+
+msgid "One part per object (fast)"
+msgstr "Une pièce par objet (rapide)"
+
+msgid "Group by object (separate solids)"
+msgstr "Regroupement par objet (solides séparés)"
+
+msgid "Fuse by object (faceted profiles, 0.01 mm)"
+msgstr "Fusion par objet (profils à facettes, 0,01 mm)"
+
+msgid "Fuse by layer (rectangular profile, layer height)"
+msgstr "Fusion par couche (section rectangulaire, hauteur de couche)"
+
+msgid "Fuse by object (rectangular profile, layer height)"
+msgstr "Fusion par objet (section rectangulaire, hauteur de couche)"
+
+msgid "Fuse into one part per object"
+msgstr "Une pièce par objet"
+
+msgid "Choose how to group the STEP geometry."
+msgstr "Choisir le regroupement des volumes dans le fichier STEP."
+
+msgid "All sliced objects"
+msgstr "Tous les objets tranchés"
+
+msgid "STEP saved. The following objects contain disconnected solids (count in parentheses)."
+msgstr "STEP enregistré. Les objets suivants contiennent plusieurs solides disjoints (nombre entre parenthèses)."
+
+msgid "Building extrusion solids..."
+msgstr "Construction des solides d’extrusion…"
+
+msgid "Fusing segments within each layer..."
+msgstr "Fusion des segments de chaque couche…"
+
+msgid "Fusing layers within each object..."
+msgstr "Fusion des couches de chaque objet…"
+
+msgid "Assembling STEP parts..."
+msgstr "Assemblage des pièces STEP…"
+
+msgid "Converting shapes to STEP entities..."
+msgstr "Conversion des solides en entités STEP…"
+
+msgid "Writing the STEP file..."
+msgstr "Écriture du fichier STEP…"
+
+msgid "Saving the completed file..."
+msgstr "Enregistrement du fichier terminé…"
+
+msgid "STEP export details"
+msgstr "Détails de l’export STEP"
+
+msgid "STEP destination"
+msgstr "Destination STEP"
+
+msgid "Cancellation requested."
+msgstr "Annulation demandée."
+
+msgid "Solids kept separate"
+msgstr "Solides conservés séparément"
+
+msgid "STEP file writing is still in progress."
+msgstr "L’écriture du STEP se poursuit."
+
+#, c-format
+msgid "Progress %d %%  |  Elapsed %.1f s"
+msgstr "Avancement %d %%  |  Temps écoulé %.1f s"
+
+msgid "STEP export failed."
+msgstr "L’export STEP a échoué."
+
+msgid "STEP file saved."
+msgstr "Fichier STEP enregistré."
+
+msgid "STEP export cancelled."
+msgstr "Export STEP annulé."

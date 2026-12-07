@@ -1877,6 +1877,12 @@ void MainFrame::init_menubar_as_editor()
         append_menu_item(export_menu, wxID_ANY, _L("Export &Toolpaths as OBJ") + dots, _L("Export toolpaths as OBJ"),
             [this](wxCommandEvent&) { if (m_plater) m_plater->export_toolpaths_to_obj(); }, "export_plater", nullptr,
             [this]() {return can_export_toolpaths(); }, this);
+#ifdef SLIC3R_ENABLE_FORMAT_STEP
+        append_menu_item(export_menu, wxID_ANY, _L("Export Extrusion Toolpaths as STEP") + dots,
+            _L("Export the selected part's extrusion solids as STEP"),
+            [this](wxCommandEvent&) { if (m_plater) m_plater->export_toolpaths_to_step(); }, "export_plater", nullptr,
+            [this]() { return m_plater && m_plater->can_export_toolpaths_to_step(); }, this);
+#endif
         export_menu->AppendSeparator();
         append_menu_item(export_menu, wxID_ANY, _L("Export &Config") + dots +"\tCtrl+E", _L("Export current configuration to file"),
             [this](wxCommandEvent&) { export_config(); }, "export_config", nullptr,

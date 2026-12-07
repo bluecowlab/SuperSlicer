@@ -5,6 +5,8 @@
 #include "STEP.hpp"
 #include "occt_wrapper/OCCTWrapper.hpp"
 
+#include "libslic3r/GCode/ToolpathBeads.hpp"
+
 #include "libslic3r/Model.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/Utils.hpp"
@@ -26,62 +28,83 @@
 
 namespace Slic3r {
 
-#if __APPLE__
-extern "C" bool load_step_internal(const char *path, OCCTResult* res, std::optional<std::pair<double, double>> deflections /*= std::nullopt*/);
+#if defined(__APPLE__) && defined(SLIC3R_ENABLE_FORMAT_STEP)
+extern "C" bool load_step_internal(const char *path, OCCTResult *res, std::optional<std::pair<double, double>> deflections);
+extern "C" bool write_toolpaths_step_with_progress(
+    const std::string &, const std::vector<StepBead> &, const StepToolpathOptions &, const StepExportProgress &, std::string &);
 #endif
-
-// Inside deflections pair:
-// * first value is linear deflection
-// * second value is angle deflection
-LoadStepFn get_load_step_fn()
-{
-    static LoadStepFn load_step_fn = nullptr;
 
 #ifndef __APPLE__
-    constexpr const char* fn_name = "load_step_internal";
-#endif
-
-    if (!load_step_fn) {
-        auto libpath = boost::dll::program_location().parent_path();
+template<class Function>
+Function load_occt_symbol(const char *name)
+{
+    auto libpath = boost::dll::program_location().parent_path();
 #ifdef _WIN32
-        libpath /= "OCCTWrapper.dll";
-        HMODULE module = LoadLibraryW(libpath.wstring().c_str());
-        if (module == NULL)
-            throw Slic3r::RuntimeError("Cannot load OCCTWrapper.dll");
-
-        try {
-            FARPROC farproc = GetProcAddress(module, fn_name);
-            if (! farproc) {
-                DWORD ec = GetLastError();
-                throw Slic3r::RuntimeError(std::string("Cannot load function from OCCTWrapper.dll: ") + fn_name
-                                           + "\n\nError code: " + std::to_string(ec));
-            }
-            load_step_fn = reinterpret_cast<LoadStepFn>(farproc);
-        } catch (const Slic3r::RuntimeError&) {
-            FreeLibrary(module);
-            throw;
-        }
-#elif __APPLE__
-        load_step_fn = &load_step_internal;
+    libpath /= "OCCTWrapper.dll";
+    static const HMODULE module = LoadLibraryW(libpath.wstring().c_str());
+    if (module == nullptr)
+        throw Slic3r::RuntimeError("Cannot load OCCTWrapper.dll");
+    auto symbol = GetProcAddress(module, name);
 #else
-        libpath /= "OCCTWrapper.so";
-        void *plugin_ptr = dlopen(libpath.c_str(), RTLD_NOW | RTLD_GLOBAL);
-
-        if (plugin_ptr) {
-            load_step_fn = reinterpret_cast<LoadStepFn>(dlsym(plugin_ptr, fn_name));
-            if (!load_step_fn) {
-                dlclose(plugin_ptr);
-                throw Slic3r::RuntimeError(std::string("Cannot load function from OCCTWrapper.so: ") + fn_name
-                                           + "\n\n" + dlerror());
-            }
-        } else {
-            throw Slic3r::RuntimeError(std::string("Cannot load OCCTWrapper.so:\n\n") + dlerror());
-        }
+    libpath /= "OCCTWrapper.so";
+    static void *const module = dlopen(libpath.c_str(), RTLD_NOW | RTLD_GLOBAL);
+    if (module == nullptr)
+        throw Slic3r::RuntimeError(std::string("Cannot load OCCTWrapper.so: ") + dlerror());
+    auto symbol = dlsym(module, name);
 #endif
+    if (symbol == nullptr)
+        throw Slic3r::RuntimeError(std::string("Cannot find function in OCCTWrapper: ") + name);
+    return reinterpret_cast<Function>(symbol);
+}
+#endif
+
+LoadStepFn get_load_step_fn()
+{
+#ifdef SLIC3R_ENABLE_FORMAT_STEP
+#ifdef __APPLE__
+    return &load_step_internal;
+#else
+    static const LoadStepFn load_step_fn = load_occt_symbol<LoadStepFn>("load_step_internal");
+    return load_step_fn;
+#endif
+#else
+    return nullptr;
+#endif
+}
+
+#ifdef SLIC3R_ENABLE_FORMAT_STEP
+bool store_toolpaths_step(const std::string &filename, const std::vector<ToolpathBead> &beads,
+                          const StepToolpathOptions &options,
+                          const StepExportProgress &progress, std::string *unfused_groups)
+{
+#ifdef __APPLE__
+    const WriteToolpathsStepFn write_step = &write_toolpaths_step_with_progress;
+#else
+    static const WriteToolpathsStepFn write_step = load_occt_symbol<WriteToolpathsStepFn>("write_toolpaths_step_with_progress");
+#endif
+    auto to_coordinates = [](const Vec3f &point) -> std::array<double, 3> {
+        return {point.x(), point.y(), point.z()};
+    };
+    std::vector<StepBead> geometry;
+    geometry.reserve(beads.size());
+    for (const ToolpathBead &bead : beads) {
+        const bool bridge = bead.role == GCodeExtrusionRole::BridgeInfill ||
+                            bead.role == GCodeExtrusionRole::InternalBridgeInfill;
+        auto &target = geometry.emplace_back(StepBead{to_coordinates(bead.start), bead.layer_id, bridge, {}, bead.object_id});
+        target.segments.reserve(bead.segments.size());
+        for (const ToolpathBeadSegment &segment : bead.segments)
+            target.segments.push_back({to_coordinates(segment.end), segment.width, segment.height});
     }
 
-    return load_step_fn;
+    std::string error;
+    const bool saved = write_step(filename, geometry, options, progress, error);
+    if (!saved && !error.empty())
+        throw Slic3r::RuntimeError(error);
+    if (unfused_groups != nullptr)
+        *unfused_groups = std::move(error);
+    return saved;
 }
+#endif
 
 bool load_step(const char *path, Model *model /*BBS:, ImportStepProgressFn proFn*/, std::optional<std::pair<double, double>> deflections)
 {

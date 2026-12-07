@@ -1,0 +1,837 @@
+#include "StepFacetedFusion.hpp"
+#include <clipper/clipper_z.hpp>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <codecvt>
+#include <ctime>
+#include <fstream>
+#include <future>
+#include <iomanip>
+#include <limits>
+#include <locale>
+#include <manifold/manifold.h>
+#include <map>
+#include <numeric>
+#include <sstream>
+#include <stdexcept>
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
+#include <unordered_map>
+#include <vector>
+
+namespace Slic3r
+{
+namespace
+{
+struct Cancelled {};
+using Meter = std::function<void(double)>;
+using M = manifold::Manifold;
+using V = manifold::vec3;
+constexpr double PI = 3.14159265358979323846;
+struct Seg {
+    double a, b, c, x, y, z, w, h;
+    int bridge;
+};
+double snap(double v)
+{
+    return std::round(v * 1e5) * 1e-5;
+}
+M prism(Seg s)
+{
+    const double h = s.bridge ? s.w : s.h;
+    const double r = h / 2, rx = std::min(s.w, h) / 2, flat = s.w / 2 - rx;
+    // Give round bridges a narrow contact strip instead of a tangent line.
+    const double flat_tip = flat < 1e-5 ? std::min(0.05, 0.015 / r) : 0.;
+    int n = std::max(3, int(std::ceil(PI / 4 * std::sqrt(r / .012))));
+    // Keep the axial extrema fixed and adjust the inner points to preserve area.
+    const double da = PI / (2 * n);
+    const double A = (n - 2) * std::sin(da), B = 2 * std::sin(da) - flat_tip * std::cos(da);
+    const double rho = (-B + std::sqrt(B * B + 4 * A * (PI / 2 - flat_tip))) / (2 * A);
+    // Bound the profile error: each normalized chord has its greatest
+    // radius at an endpoint and its smallest at the projection of zero.
+    double prev_x = 1, prev_y = 0;
+    for (int j = 1; j <= n; ++j) {
+        const double x = j == n ? flat_tip : rho * std::cos(da * j);
+        const double y = j == n ? 1 : rho * std::sin(da * j);
+        const double dx = x - prev_x, dy = y - prev_y;
+        const double t = std::clamp(-(prev_x * dx + prev_y * dy) / (dx * dx + dy * dy), 0., 1.);
+        if (r * std::max(std::hypot(x, y) - 1, 1 - std::hypot(prev_x + t * dx, prev_y + t * dy)) > 0.0099)
+            throw std::runtime_error("Segment profile exceeds 0.01 mm tolerance");
+        prev_x = x;
+        prev_y = y;
+    }
+    double l = std::hypot(s.x - s.a, s.y - s.b);
+    if (l < 1e-6)
+        throw std::runtime_error("Vertical extrusion");
+    double nx = (s.b - s.y) / l, ny = (s.x - s.a) / l;
+    std::vector<V> pts;
+    for (int side : {-1, 1})
+        for (int up : {-1, 1})
+            for (int j = 0; j <= n; j++) {
+                double x = j == 0 ? 1 : j == n ? flat_tip : rho * std::cos(da * j);
+                double y = j == 0 ? 0 : j == n ? 1 : rho * std::sin(da * j);
+                double off = side * (flat + x * rx);
+                for (auto p : {V(s.a, s.b, s.c), V(s.x, s.y, s.z)}) {
+                    double bottom = snap(p.z - h), top = snap(p.z);
+                    pts.emplace_back(p.x + nx * off, p.y + ny * off, bottom + (1 + up * y) * .5 * (top - bottom));
+                }
+            }
+    auto solid = M::Hull(pts);
+    const double expected = l * (2 * flat * h + PI * rx * r);
+    if (solid.Status() != M::Error::NoError || !(solid.Volume() > 0) ||
+        std::abs(solid.Volume() - expected) > expected * 0.002)
+        throw std::runtime_error("Invalid segment volume");
+    return solid;
+}
+
+using Loop = std::vector<unsigned>;
+struct Panel {
+    Loop ids;
+    V normal;
+};
+double dot3(V a, V b)
+{
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+V cross3(V a, V b)
+{
+    return V(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+}
+double len(V a)
+{
+    return std::sqrt(dot3(a, a));
+}
+uint64_t key(unsigned a, unsigned b)
+{
+    return (uint64_t(a) << 32) | b;
+}
+// Join adjacent coplanar triangles across a single edge. Keep short, simple
+// loops so through-holes require no global wire nesting or sewing.
+std::vector<Panel> panels(const manifold::MeshGL64 &m, const std::function<void(double)> &report)
+{
+    const size_t nt = m.triVerts.size() / 3;
+    std::unordered_map<uint64_t, unsigned> edge;
+    edge.reserve(nt * 3);
+    std::vector<double> areas(nt);
+    std::vector<V> normals(nt);
+    auto pos = [&](unsigned i) { return m.GetVertPos(i); };
+    auto vertex = [&](size_t t, int j) { return unsigned(m.triVerts[3 * t + j % 3]); };
+    for (unsigned i = 0; i < nt; ++i) {
+        if (i % 4096 == 0)
+            report(0.35 * i / nt);
+        V n = cross3(pos(vertex(i, 1)) - pos(vertex(i, 0)), pos(vertex(i, 2)) - pos(vertex(i, 0)));
+        if (!(len(n) > 0)) {
+            std::ostringstream message;
+            message << std::setprecision(16) << "Zero-area STEP triangle";
+            for (int j = 0; j < 3; ++j) {
+                V p = pos(vertex(i, j));
+                message << " (" << p.x << ", " << p.y << ", " << p.z << ')';
+            }
+            throw std::runtime_error(message.str());
+        }
+        areas[i] = len(n);
+        normals[i] = n / len(n);
+        for (unsigned j = 0; j < 3; ++j) {
+            if (!edge.emplace(key(vertex(i, j), vertex(i, j + 1)), 3 * i + j).second)
+                throw std::runtime_error("Duplicate STEP edge");
+        }
+    }
+    std::vector<unsigned> order(nt);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](unsigned a, unsigned b) { return areas[a] > areas[b]; });
+    std::vector<bool> used(nt);
+    std::vector<unsigned> owner(nt);
+    std::vector<Panel> result;
+    for (size_t k = 0; k < nt; ++k) {
+        if (k % 4096 == 0)
+            report(0.35 + 0.45 * k / nt);
+        unsigned i = order[k];
+        if (used[i])
+            continue;
+        Loop loop{vertex(i, 0), vertex(i, 1), vertex(i, 2)};
+        used[i] = true;
+        owner[i] = unsigned(result.size());
+        V normal = normals[i], origin = pos(loop.front());
+        for (size_t j = 0; j < loop.size();) {
+            unsigned a = loop[j], b = loop[(j + 1) % loop.size()];
+            unsigned across = edge.at(key(b, a));
+            unsigned t = across / 3, c = vertex(t, across % 3 + 2);
+            if (loop.size() < 32 && !used[t] && dot3(normal, normals[t]) > 1 - 1e-10 &&
+                std::abs(dot3(normal, pos(c) - origin)) < 1e-9 &&
+                std::find(loop.begin(), loop.end(), c) == loop.end()) {
+                loop.insert(loop.begin() + j + 1, c);
+                used[t] = true;
+                owner[t] = unsigned(result.size());
+            } else
+                ++j;
+        }
+        result.push_back({std::move(loop), normal});
+    }
+    // OCCT ShapeFix_Shell restarts its search at the first unused face
+    // whenever it accepts a face. Emit edge-connected faces in BFS order:
+    // every prefix is connected, avoiding a quadratic scan during STEP import.
+    std::vector<unsigned> queue{0};
+    std::vector<bool> visited(result.size());
+    visited[0] = true;
+    std::vector<Panel> connected;
+    connected.reserve(result.size());
+    for (size_t i = 0; i < queue.size(); ++i) {
+        if (i % 4096 == 0)
+            report(.8 + .2 * i / result.size());
+        auto &face = result[queue[i]];
+        unsigned previous = face.ids.back();
+        for (unsigned current : face.ids) {
+            unsigned adjacent = owner[edge.at(key(current, previous)) / 3];
+            if (!visited[adjacent]) {
+                visited[adjacent] = true;
+                queue.push_back(adjacent);
+            }
+            previous = current;
+        }
+        connected.emplace_back(std::move(face));
+    }
+    if (connected.size() != result.size())
+        throw std::runtime_error("Disconnected shell");
+    return connected;
+}
+
+// Evaluate the expensive Boolean on a cancellable context. The caller alone
+// interacts with the progress dialog. Never replace a failed union by inputs.
+M unite(const std::vector<M> &parts, const Meter &report)
+{
+    if (parts.size() == 1) {
+        report(1);
+        return parts.front();
+    }
+    double sum = 0, maximum = 0;
+    for (const auto &p : parts) {
+        sum += p.Volume();
+        maximum = std::max(maximum, p.Volume());
+    }
+    manifold::ExecutionContext context;
+    auto task = std::async(std::launch::async, [&] {
+        M u = M::BatchBoolean(parts, manifold::OpType::Add).WithContext(context);
+        if (u.Status() != M::Error::NoError)
+            throw std::runtime_error("STEP Boolean failed");
+        return u.AsOriginal().Simplify(1e-5);
+    });
+    try {
+        while (task.wait_for(std::chrono::milliseconds(80)) != std::future_status::ready)
+            report(std::min(0.99, context.Progress()));
+    } catch (...) {
+        context.Cancel();
+        throw;
+    }
+    M result = task.get();
+    double vol = result.Volume(), margin = 1e-5 * sum;
+    if (result.Status() != M::Error::NoError || !(vol > 0 && vol >= maximum - margin && vol <= sum + margin))
+        throw std::runtime_error("STEP union failed volume check");
+    report(1);
+    return result;
+}
+
+// The first boundary hit from an interior point must be an exit. Retry
+// with another direction near a seam. The endpoint lies above the whole solid.
+bool inside(const M &solid, V point)
+{
+    for (double a : {0.01372, -0.07541}) {
+        V direction(a, 0.003519, solid.BoundingBox().max.z - point.z + 1);
+        auto hits = solid.RayCast(point, point + direction);
+        if (!hits.empty() && dot3(hits.front().normal, direction) > 0)
+            return true;
+    }
+    return false;
+}
+
+struct Geometry {
+    std::string name;
+    std::vector<M> shapes;
+    std::vector<V> witnesses;
+    std::vector<Seg> flat_segments;
+};
+
+// Union the flat-ended rectangular footprints before creating any 3D faces.
+// Use a 1 nm grid for XY booleans. Winding preserves holes in both stages.
+M extrude_layer(Geometry &layer, double height, const Meter &report)
+{
+    namespace clip = ClipperLib_Z;
+    constexpr double scale = 1e6; // integer units per mm
+    const auto &segments = layer.flat_segments;
+    const double top = snap(segments.front().z);
+    const double bottom = snap(top - height);
+    if (!(top > bottom))
+        throw std::runtime_error("Invalid rectangular layer height");
+    const auto point = [=](double x, double y) {
+        return clip::IntPoint(std::llround(x * scale), std::llround(y * scale), 0);
+    };
+    clip::Clipper merge(clip::ioStrictlySimple);
+    clip::Paths boundaries;
+    constexpr size_t batch = 512;
+    for (size_t first = 0; first < segments.size(); first += batch) {
+        report(0.7 * first / segments.size());
+        clip::Clipper local(clip::ioStrictlySimple);
+        for (size_t i = first; i < std::min(first + batch, segments.size()); ++i) {
+            const Seg &s = segments[i];
+            if (snap(s.c) != top || snap(s.z) != top)
+                throw std::runtime_error("Rectangular extrusion requires a horizontal layer");
+            const double length = std::hypot(s.x - s.a, s.y - s.b);
+            if (!(length > 1e-6))
+                throw std::runtime_error("Zero length rectangular segment");
+            const double dx = (s.b-s.y) * s.w / (2 * length);
+            const double dy = (s.x-s.a) * s.w / (2 * length);
+            clip::Path rect{point(s.a-dx,s.b-dy), point(s.x-dx,s.y-dy),
+                            point(s.x+dx,s.y+dy), point(s.a+dx,s.b+dy)};
+            if (!local.AddPath(rect, clip::ptSubject, true))
+                throw std::runtime_error("Degenerate rectangular footprint");
+            layer.witnesses.emplace_back((s.a+s.x)*.5, (s.b+s.y)*.5, (bottom+top)*.5);
+        }
+        boundaries.clear();
+        if (!local.Execute(clip::ctUnion, boundaries, clip::pftNonZero, clip::pftNonZero))
+            throw std::runtime_error("Rectangular footprint union failed");
+        if (segments.size() > batch)
+            merge.AddPaths(boundaries, clip::ptSubject, true);
+    }
+    report(.75);
+    if (segments.size() > batch) {
+        boundaries.clear();
+        if (!merge.Execute(clip::ctUnion, boundaries, clip::pftNonZero, clip::pftNonZero))
+            throw std::runtime_error("Rectangular layer union failed");
+    }
+    manifold::Polygons contours;
+    double area = 0.;
+    for (const auto &boundary : boundaries) {
+        auto &contour = contours.emplace_back();
+        contour.reserve(boundary.size());
+        for (const auto &p : boundary)
+            contour.emplace_back(p.x()/scale, p.y()/scale);
+        area += clip::Area(boundary) / (scale * scale);
+    }
+    report(.85);
+    auto solid = M::Extrude(contours, top-bottom).Translate({0.,0.,bottom});
+    solid = solid.AsOriginal().Simplify(1e-6).SetTolerance(1e-6);
+    const double expected = area * (top-bottom);
+    if (!(expected > 0) || solid.Status() != M::Error::NoError ||
+        !std::isfinite(solid.Volume()) || std::abs(solid.Volume()-expected) > std::max(1e-9, expected*1e-6))
+        throw std::runtime_error("Extruded volume differs from layer area times height");
+    report(1);
+    return solid;
+}
+
+// Keep an interior witness for every source segment, including infill.
+// Tests additionally check material/void samples after STEP import.
+void verify(const Geometry &g, const Meter &report)
+{
+    // Keep checks cancellable and bound CPU use on the desktop.
+    tbb::task_arena arena(std::min(6, tbb::this_task_arena::max_concurrency()));
+    for (size_t first = 0; first < g.witnesses.size(); first += 32) {
+        report(double(first) / g.witnesses.size());
+        size_t end = std::min(first + 32, g.witnesses.size());
+        arena.execute([&] {
+            tbb::parallel_for(first, end, [&](size_t i) {
+                if (!inside(g.shapes.front(), g.witnesses[i]))
+                    throw std::runtime_error(g.name + " lost material at segment " + std::to_string(i + 1));
+            });
+        });
+    }
+}
+
+class StepStream
+{
+    std::ofstream out;
+    std::ostringstream real_buffer;
+    int last = 0;
+    bool explicit_edges = false;
+    struct Child {
+        int def, rep, placement;
+    };
+    std::vector<Child> children;
+    int next()
+    {
+        out << "#" << ++last << "=";
+        return last;
+    }
+    void end() { out << ");\n"; }
+    void refs(const std::vector<int> &ids)
+    {
+        out << '(';
+        size_t n = 0;
+        for (int id : ids) {
+            if (n)
+                out << ',';
+            if (++n % 12 == 0)
+                out << '\n';
+            out << '#' << id;
+        }
+        out << ')';
+    }
+    // Preserve the original 16 significant digits. A STEP REAL must still
+    // contain a decimal point, even when the mantissa is an integer.
+    void real(double value)
+    {
+        real_buffer.str({});
+        real_buffer << value;
+        auto text = real_buffer.str();
+        if (text.find('.') == std::string::npos) {
+            const auto exponent = text.find('E');
+            text.insert(exponent == std::string::npos ? text.size() : exponent, 1, '.');
+        }
+        out << text;
+    }
+    int xyz(V p, bool point)
+    {
+        int id = next();
+        out << (point ? "CARTESIAN_POINT" : "DIRECTION") << "('',(";
+        real(p.x);
+        out << ',';
+        real(p.y);
+        out << ',';
+        real(p.z);
+        out << ')';
+        end();
+        return id;
+    }
+
+  public:
+    // Some OCCT readers treat the complex FACETED_BREP + BREP_WITH_VOIDS
+    // as a plain solid. Use advanced topology for the entire product if
+    // any of its connected components encloses a negative shell.
+    void set_voids(bool present) { explicit_edges = present; }
+    StepStream(const std::filesystem::path &file) : out(file, std::ios::binary)
+    {
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        out.imbue(std::locale::classic());
+        real_buffer.exceptions(std::ios::badbit | std::ios::failbit);
+        real_buffer.imbue(std::locale::classic());
+        real_buffer << std::uppercase << std::setprecision(16);
+        auto now = std::time(nullptr);
+        std::tm utc{};
+#ifdef _WIN32
+        gmtime_s(&utc, &now);
+#else
+        gmtime_r(&now, &utc);
+#endif
+        out << R"(ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('Extrusion toolpaths'),'2;1');
+FILE_NAME('',')"
+            << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ") << R"(',(''),(''),'SuperSlicer','SuperSlicer','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#2);
+#2=APPLICATION_CONTEXT('core data for automotive mechanical design processes');
+#3=PRODUCT_CONTEXT('',#2,'mechanical');
+#4=PRODUCT_DEFINITION_CONTEXT('part definition',#2,'design');
+#5=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#6=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+#7=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());
+#8=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-7),#5,'distance_accuracy_value','');
+#9=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#8))GLOBAL_UNIT_ASSIGNED_CONTEXT((#5,#6,#7))REPRESENTATION_CONTEXT('',''));
+#10=CARTESIAN_POINT('',(0.,0.,0.));
+#11=AXIS2_PLACEMENT_3D('',#10,$,$);
+)";
+        last = 11;
+    }
+    int shell(const manifold::MeshGL64 &mesh, const std::vector<Panel> &faces, bool invert,
+              const std::function<void(double)> &report)
+    {
+        std::vector<int> pts(mesh.vertProperties.size() / 3), vertices(pts.size()), face_ids;
+        std::unordered_map<uint64_t, int> edges;
+        auto edge = [&](unsigned a, unsigned b) {
+            auto vi = std::min(a, b), vj = std::max(a, b);
+            auto &id = edges[key(vi, vj)];
+            if (!id) {
+                for (auto v : {vi, vj})
+                    if (!vertices[v]) {
+                        vertices[v] = next();
+                        out << "VERTEX_POINT('',#" << pts[v];
+                        end();
+                    }
+                V delta = mesh.GetVertPos(vj) - mesh.GetVertPos(vi);
+                int direction = xyz(delta / len(delta), false);
+                int vector = next();
+                out << "VECTOR('',#" << direction << ",1.";
+                end();
+                int line = next();
+                out << "LINE('',#" << pts[vi] << ",#" << vector;
+                end();
+                id = next();
+                out << "EDGE_CURVE('',#" << vertices[vi] << ",#" << vertices[vj] << ",#" << line << ",.T.";
+                end();
+            }
+            int oriented = next();
+            out << "ORIENTED_EDGE('',*,*,#" << id << (a < b ? ",.T." : ",.F.");
+            end();
+            return oriented;
+        };
+        struct Direction {
+            int id = 0;
+            V normal{};
+            std::map<std::array<double, 3>, int> planes;
+        };
+        std::map<std::array<long long, 3>, Direction> dirs;
+        for (size_t f = 0; f < faces.size(); ++f) {
+            if (f % 1024 == 0)
+                report(double(f) / faces.size());
+            auto &face = faces[f];
+            std::vector<int> list;
+            for (auto v : face.ids) {
+                if (!pts[v])
+                    pts[v] = xyz(mesh.GetVertPos(v), true);
+                list.push_back(pts[v]);
+            }
+            V n = face.normal;
+            if (invert) {
+                std::reverse(list.begin(), list.end());
+                n = -n;
+            }
+            auto &d = dirs[{llround(n.x * 1e12), llround(n.y * 1e12), llround(n.z * 1e12)}];
+            if (!d.id) {
+                d.id = xyz(n, false);
+                d.normal = n;
+            }
+            // Use the normal actually written, since the existing direction
+            // cache may represent several nearby normals. Discard only
+            // coordinates multiplied by exactly zero in the plane equation.
+            // Equality then proves coplanarity without rounding a dot product.
+            const V origin = mesh.GetVertPos(invert ? face.ids.back() : face.ids.front());
+            auto &plane = d.planes[{d.normal.x == 0 ? 0.0 : origin.x,
+                                    d.normal.y == 0 ? 0.0 : origin.y,
+                                    d.normal.z == 0 ? 0.0 : origin.z}];
+            if (!plane) {
+                int axis = next();
+                out << "AXIS2_PLACEMENT_3D('',#" << list[0] << ",#" << d.id << ",$";
+                end();
+                plane = next();
+                out << "PLANE('',#" << axis;
+                end();
+            }
+            if (explicit_edges) {
+                auto order = face.ids;
+                if (invert)
+                    std::reverse(order.begin(), order.end());
+                for (size_t j = 0; j < order.size(); ++j)
+                    list[j] = edge(order[j], order[(j + 1) % order.size()]);
+            }
+            int loop = next();
+            out << (explicit_edges ? "EDGE_LOOP(''," : "POLY_LOOP('',");
+            refs(list);
+            end();
+            int bound = next();
+            out << "FACE_OUTER_BOUND('',#" << loop << ",.T.";
+            end();
+            face_ids.push_back(next());
+            out << (explicit_edges ? "ADVANCED_FACE('',(#" : "FACE_SURFACE('',(#") << bound << "),#" << plane
+                << ",.T.";
+            end();
+        }
+        int id = next();
+        out << "CLOSED_SHELL('',";
+        refs(face_ids);
+        end();
+        return id;
+    }
+    int solid(int outer, const std::vector<int> &holes = {})
+    {
+        if (holes.empty()) {
+            int id = next();
+            out << (explicit_edges ? "MANIFOLD_SOLID_BREP('',#" : "FACETED_BREP('',#") << outer;
+            end();
+            return id;
+        }
+        std::vector<int> reversed;
+        for (int shell : holes) {
+            reversed.push_back(next());
+            out << "ORIENTED_CLOSED_SHELL('',*,#" << shell << ",.F.";
+            end();
+        }
+        int id = next();
+        out << "BREP_WITH_VOIDS('',#" << outer << ",";
+        refs(reversed);
+        end();
+        return id;
+    }
+    // Encode non-ASCII product names and protect Part 21 delimiters.
+    static std::string encode(const std::string &s)
+    {
+        std::ostringstream out;
+        out.imbue(std::locale::classic());
+        for (char32_t c : std::wstring_convert<std::codecvt_utf8<char32_t>, char32_t>().from_bytes(s)) {
+            if (c == 39)
+                out << "''";
+            else if (c == 92)
+                out << "\\\\";
+            else if (c >= 32 && c < 127)
+                out << char(c);
+            else
+                out << "\\X4\\" << std::hex << std::uppercase << std::setw(8) << std::setfill('0') << unsigned(c)
+                    << "\\X0\\";
+        }
+        return out.str();
+    }
+    Child product(const std::string &label, std::vector<int> bodies, bool root)
+    {
+        const std::string name = encode(label);
+        int product = next();
+        out << "PRODUCT('" << name << "','" << name << "','',(#3)";
+        end();
+        int form = next();
+        out << "PRODUCT_DEFINITION_FORMATION('','',#" << product;
+        end();
+        int def = next();
+        out << "PRODUCT_DEFINITION('design','',#" << form << ",#4";
+        end();
+        int shape = next();
+        out << "PRODUCT_DEFINITION_SHAPE('','',#" << def;
+        end();
+        bodies.push_back(11);
+        int rep = next();
+        out << (root             ? "SHAPE_REPRESENTATION('',"
+                : explicit_edges ? "ADVANCED_BREP_SHAPE_REPRESENTATION('',"
+                                 : "FACETED_BREP_SHAPE_REPRESENTATION('',");
+        refs(bodies);
+        out << ",#9";
+        end();
+        next();
+        out << "SHAPE_DEFINITION_REPRESENTATION(#" << shape << ",#" << rep;
+        end();
+        int placement = 11;
+        if (!root) {
+            placement = next();
+            out << "AXIS2_PLACEMENT_3D('',#10,$,$";
+            end();
+        }
+        return {def, rep, placement};
+    }
+    void group(const std::string &label, const std::vector<int> &bodies)
+    {
+        children.push_back(product(label, bodies, false));
+    }
+    void finish()
+    {
+        std::vector<int> placements;
+        for (const auto &child : children)
+            placements.push_back(child.placement);
+        auto parent = product("Extrusion toolpaths", placements, true);
+        int i = 0;
+        for (const auto &child : children) {
+            int occurrence = next();
+            out << "NEXT_ASSEMBLY_USAGE_OCCURRENCE('" << ++i << "','','',#" << parent.def << ",#" << child.def
+                << ",$";
+            end();
+            int placement = next();
+            out << "PRODUCT_DEFINITION_SHAPE('Placement','',#" << occurrence;
+            end();
+            int transformation = next();
+            out << "ITEM_DEFINED_TRANSFORMATION('','',#11,#" << child.placement;
+            end();
+            int rel = next();
+            out << "(REPRESENTATION_RELATIONSHIP('','',#" << child.rep << ",#" << parent.rep
+                << ") REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#" << transformation
+                << ") SHAPE_REPRESENTATION_RELATIONSHIP()";
+            end();
+            next();
+            out << "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#" << rel << ",#" << placement;
+            end();
+        }
+        out << "ENDSEC;\nEND-ISO-10303-21;\n";
+        out.close();
+    }
+};
+size_t save_group(StepStream &writer, Geometry &g, const Meter &report)
+{
+    double check_share = g.shapes.front().NumTri() > 100000 ? .55 : .20;
+    verify(g, [&](double f) { report(f * check_share); });
+    const size_t triangles = g.shapes.front().NumTri();
+    auto shells = g.shapes.front().Decompose();
+    std::vector<int> ids(shells.size());
+    std::vector<std::vector<int>> holes(shells.size());
+    std::vector<double> volumes;
+    for (const auto &shell : shells)
+        volumes.push_back(shell.Volume());
+    writer.set_voids(std::any_of(volumes.begin(), volumes.end(), [](double v) { return v < 0; }));
+    size_t done = 0;
+    for (size_t i = 0; i < shells.size(); ++i) {
+        if (!std::isfinite(volumes[i]) || std::abs(volumes[i]) <= 1e-12)
+            throw std::runtime_error("Degenerate shell in " + g.name);
+        const auto mesh = shells[i].GetMeshGL64();
+        const size_t size = shells[i].NumTri();
+        auto meter = [&](double f) { report(check_share + (1 - check_share) * (done + size * f) / triangles); };
+        const auto faces = panels(mesh, [&](double f) { meter(.4 * f); });
+        ids[i] = writer.shell(mesh, faces, volumes[i] < 0, [&](double f) { meter(.4 + .6 * f); });
+        if (volumes[i] < 0) {
+            size_t parent = shells.size();
+            double smallest = std::numeric_limits<double>::max();
+            for (size_t j = 0; j < shells.size(); ++j) {
+                if (volumes[j] <= 0 || volumes[j] >= smallest || !inside(shells[j], mesh.GetVertPos(0)))
+                    continue;
+                parent = j;
+                smallest = volumes[j];
+            }
+            if (parent == shells.size())
+                throw std::runtime_error("Uncontained void in " + g.name);
+            holes[parent].push_back(ids[i]);
+        }
+        done += size;
+    }
+    std::vector<int> bodies;
+    for (size_t i = 0; i < shells.size(); ++i)
+        if (volumes[i] > 0)
+            bodies.push_back(writer.solid(ids[i], holes[i]));
+    writer.group(g.name, bodies);
+    report(1);
+    return bodies.size();
+}
+} // namespace
+
+bool write_faceted_step(const std::filesystem::path &file, const std::vector<StepBead> &beads,
+                        const StepToolpathOptions &options, const StepExportProgress &progress,
+                        std::string &warnings)
+{
+    auto report = [&](StepExportUpdate update) {
+        if (progress && !progress(update))
+            throw Cancelled{};
+    };
+    auto begin = [&](StepExportPhase phase, size_t index, size_t count, const std::string &name) -> Meter {
+        report({phase, index, count, 0, StepExportEvent::Begin, name});
+        return [&, phase, index, count](double f) { report({phase, index, count, f}); };
+    };
+    const bool by_object = fuse_by_object(options.grouping);
+    const bool rectangular = rectangular_profile(options.grouping);
+    std::map<std::pair<uint16_t, uint16_t>, Geometry> layers;
+    std::map<uint16_t, Geometry> objects;
+    std::vector<Geometry> results;
+    std::string active;
+    try {
+        auto meter = begin(StepExportPhase::Build, 0, 1, "");
+        for (size_t i = 0; i < beads.size(); ++i) {
+            const auto &b = beads[i];
+            auto &layer = layers[{b.object_id, b.layer_id}];
+            layer.name = "Layer " + std::to_string(b.layer_id);
+            active = layer.name + ", bead " + std::to_string(i + 1);
+            auto start = b.start;
+            if (b.segments.empty())
+                throw std::runtime_error("Empty extrusion");
+            size_t j = 0;
+            for (const auto &seg : b.segments) {
+                if (j % 32 == 0)
+                    meter((i + double(j) / b.segments.size()) / beads.size());
+                ++j;
+                for (auto point : {start, seg.end})
+                    for (double x : point)
+                        if (!std::isfinite(x) || std::abs(x) > 1e6)
+                            throw std::runtime_error("Invalid coordinates");
+                if (!(seg.width > 1e-5 && seg.height > 1e-5 && seg.width <= 100 && seg.height <= 100))
+                    throw std::runtime_error("Invalid extrusion dimensions");
+                Seg s{start[0],   start[1],  start[2],   seg.end[0], seg.end[1],
+                      seg.end[2], seg.width, seg.height, b.bridge};
+                if (rectangular)
+                    layer.flat_segments.push_back(s);
+                else {
+                    layer.shapes.push_back(prism(s));
+                    layer.witnesses.emplace_back((s.a + s.x) * .5, (s.b + s.y) * .5,
+                                                 (s.c + s.z - (s.bridge ? s.w : s.h)) * .5);
+                }
+                start = seg.end;
+            }
+        }
+        size_t i = 0;
+        std::pair<uint16_t,uint16_t> previous{};
+        double previous_top = 0.;
+        for (auto &entry : layers) {
+            auto &g = entry.second;
+            active = g.name;
+            meter = begin(StepExportPhase::FuseLayers, i++, layers.size(), active);
+            M result;
+            if (rectangular) {
+                const double top = snap(g.flat_segments.front().z);
+                // Use consecutive print planes for adaptive layers and bridges.
+                // At a gap, ordinary extrusions carry the local layer height.
+                double height = std::numeric_limits<double>::infinity();
+                if (i > 1 && previous.first == entry.first.first &&
+                    previous.second + 1 == entry.first.second && top > previous_top)
+                    height = top - previous_top;
+                else {
+                    for (const Seg &s : g.flat_segments)
+                        if (!s.bridge)
+                            height = std::min(height, s.h);
+                    if (!std::isfinite(height)) {
+                        if ((i == 1 || previous.first != entry.first.first) &&
+                            entry.first.second <= 1 && top > 0. && top <= g.flat_segments.front().h)
+                            height = top;
+                        else
+                            throw std::runtime_error("Missing layer height for isolated bridge layer");
+                    }
+                }
+                result = extrude_layer(g, height, meter);
+                previous = entry.first;
+                previous_top = top;
+                g.flat_segments.clear();
+            } else
+                result = unite(g.shapes, meter);
+            g.shapes.clear();
+            if (by_object) {
+                auto id = entry.first.first;
+                auto &o = objects[id];
+                o.name = id > 0 && id < options.object_names.size() && !options.object_names[id].empty()
+                             ? options.object_names[id]
+                             : "Object " + std::to_string(id ? id : 1);
+                o.shapes.push_back(std::move(result));
+                o.witnesses.insert(o.witnesses.end(), g.witnesses.begin(), g.witnesses.end());
+            } else {
+                g.shapes.push_back(std::move(result));
+                results.push_back(std::move(g));
+            }
+        }
+        layers.clear();
+        i = 0;
+        for (auto &entry : objects) {
+            auto &g = entry.second;
+            active = g.name;
+            meter = begin(StepExportPhase::FuseObjects, i++, objects.size(), active);
+            // The inexpensive disjoint batches run first. Reserve most of
+            // the estimate for the last, much larger intersections.
+            g.shapes = {unite(g.shapes, [&](double f) { meter(std::pow(f, 16)); })};
+            if (rectangular) {
+                // Preserve topology when separate walls meet at a point.
+                // Collapse sub-grid intersection edges on each shell.
+                auto mesh = g.shapes.front().GetMeshGL64();
+                for (auto &value : mesh.vertProperties)
+                    value = std::round(value * 1e6) / 1e6;
+                M clean = M(mesh).AsOriginal().Simplify(1e-6);
+                if (clean.Status() != M::Error::NoError || !(clean.Volume() > 0) ||
+                    std::abs(clean.Volume()-g.shapes.front().Volume()) > clean.Volume()*1e-6)
+                    throw std::runtime_error("Invalid rectangular interface after vertex snapping");
+                g.shapes.front() = std::move(clean);
+            }
+            results.push_back(std::move(g));
+        }
+        begin(StepExportPhase::Assemble, 0, 1, "");
+        StepStream writer(file);
+        std::string disconnected;
+        for (size_t k = 0; k < results.size(); ++k) {
+            auto &g = results[k];
+            active = g.name;
+            size_t count = save_group(writer, g, begin(StepExportPhase::Transfer, k, results.size(), active));
+            if (by_object && count > 1) {
+                if (!disconnected.empty())
+                    disconnected += '\n';
+                disconnected += active + " (" + std::to_string(count) + ")";
+                report({StepExportPhase::Transfer, k, results.size(), 1, StepExportEvent::KeepSeparate,
+                        active + " (" + std::to_string(count) + ")"});
+            }
+            g.shapes.clear();
+        }
+        begin(StepExportPhase::Write, 0, 1, "");
+        writer.finish();
+        warnings = std::move(disconnected);
+        return true;
+    } catch (const Cancelled &) {
+        return false;
+    } catch (const std::exception &e) {
+        throw std::runtime_error(active + " / " + e.what());
+    }
+}
+} // namespace Slic3r
