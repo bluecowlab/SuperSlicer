@@ -90,8 +90,10 @@ M prism(Seg s)
 }
 
 using Loop = std::vector<unsigned>;
+// A planar face: its outer loop first, counter-clockwise seen from outside,
+// then its holes, clockwise.
 struct Panel {
-    Loop ids;
+    std::vector<Loop> loops;
     V normal;
 };
 double dot3(V a, V b)
@@ -110,8 +112,9 @@ uint64_t key(unsigned a, unsigned b)
 {
     return (uint64_t(a) << 32) | b;
 }
-// Join adjacent coplanar triangles across a single edge. Keep short, simple
-// loops so through-holes require no global wire nesting or sewing.
+// Gather each maximal edge-connected region of coplanar triangles into one
+// face bounded by its outer loop and its holes. A region with many holes, or
+// whose boundary passes twice through a vertex, is split into simple panels.
 std::vector<Panel> panels(const manifold::MeshGL64 &m, const std::function<void(double)> &report)
 {
     const size_t nt = m.triVerts.size() / 3;
@@ -123,7 +126,7 @@ std::vector<Panel> panels(const manifold::MeshGL64 &m, const std::function<void(
     auto vertex = [&](size_t t, int j) { return unsigned(m.triVerts[3 * t + j % 3]); };
     for (unsigned i = 0; i < nt; ++i) {
         if (i % 4096 == 0)
-            report(0.35 * i / nt);
+            report(0.25 * i / nt);
         V n = cross3(pos(vertex(i, 1)) - pos(vertex(i, 0)), pos(vertex(i, 2)) - pos(vertex(i, 0)));
         if (!(len(n) > 0)) {
             std::ostringstream message;
@@ -141,36 +144,128 @@ std::vector<Panel> panels(const manifold::MeshGL64 &m, const std::function<void(
                 throw std::runtime_error("Duplicate STEP edge");
         }
     }
+    // Half-edge h runs from vertex h % 3 to the next one of triangle h / 3.
+    auto twin = [&](unsigned h) {
+        return edge.at(key(vertex(h / 3, h % 3 + 1), vertex(h / 3, h % 3)));
+    };
+    // Grow every region from its largest triangle, whose plane is the most
+    // accurate. Each added vertex must lie on that plane within 1e-9 mm.
     std::vector<unsigned> order(nt);
     std::iota(order.begin(), order.end(), 0);
     std::sort(order.begin(), order.end(), [&](unsigned a, unsigned b) { return areas[a] > areas[b]; });
-    std::vector<bool> used(nt);
-    std::vector<unsigned> owner(nt);
-    std::vector<Panel> result;
+    constexpr unsigned none = std::numeric_limits<unsigned>::max();
+    std::vector<unsigned> region(nt, none);
+    std::vector<V> region_normal;
+    std::vector<unsigned> stack;
     for (size_t k = 0; k < nt; ++k) {
         if (k % 4096 == 0)
-            report(0.35 + 0.45 * k / nt);
-        unsigned i = order[k];
-        if (used[i])
+            report(0.25 + 0.3 * k / nt);
+        const unsigned seed = order[k];
+        if (region[seed] != none)
             continue;
-        Loop loop{vertex(i, 0), vertex(i, 1), vertex(i, 2)};
-        used[i] = true;
-        owner[i] = unsigned(result.size());
-        V normal = normals[i], origin = pos(loop.front());
-        for (size_t j = 0; j < loop.size();) {
-            unsigned a = loop[j], b = loop[(j + 1) % loop.size()];
-            unsigned across = edge.at(key(b, a));
-            unsigned t = across / 3, c = vertex(t, across % 3 + 2);
-            if (loop.size() < 32 && !used[t] && dot3(normal, normals[t]) > 1 - 1e-10 &&
-                std::abs(dot3(normal, pos(c) - origin)) < 1e-9 &&
-                std::find(loop.begin(), loop.end(), c) == loop.end()) {
-                loop.insert(loop.begin() + j + 1, c);
-                used[t] = true;
-                owner[t] = unsigned(result.size());
-            } else
-                ++j;
+        const unsigned r = unsigned(region_normal.size());
+        const V normal = normals[seed], origin = pos(vertex(seed, 0));
+        region_normal.push_back(normal);
+        region[seed] = r;
+        stack.assign(1, seed);
+        while (!stack.empty()) {
+            const unsigned t = stack.back();
+            stack.pop_back();
+            for (unsigned j = 0; j < 3; ++j) {
+                const unsigned across = twin(3 * t + j), u = across / 3;
+                if (region[u] == none && dot3(normal, normals[u]) > 1 - 1e-10 &&
+                    std::abs(dot3(normal, pos(vertex(u, across % 3 + 2)) - origin)) < 1e-9) {
+                    region[u] = r;
+                    stack.push_back(u);
+                }
+            }
         }
-        result.push_back({std::move(loop), normal});
+    }
+    // Follow the boundary: from the end of a boundary half-edge, turn around
+    // its vertex through the region until the next half-edge leaves it.
+    auto next_boundary = [&](unsigned h) {
+        unsigned g = 3 * (h / 3) + (h % 3 + 1) % 3;
+        for (unsigned turns = 0; region[twin(g) / 3] == region[g / 3]; ++turns) {
+            if (turns > nt)
+                throw std::runtime_error("Open STEP face boundary");
+            const unsigned back = twin(g);
+            g = 3 * (back / 3) + (back % 3 + 1) % 3;
+        }
+        return g;
+    };
+    std::vector<std::vector<Loop>> loops(region_normal.size());
+    std::vector<bool> traced(3 * nt);
+    for (unsigned h = 0; h < 3 * nt; ++h) {
+        if (h % 16384 == 0)
+            report(0.55 + 0.25 * h / (3 * nt));
+        if (traced[h] || region[twin(h) / 3] == region[h / 3])
+            continue;
+        Loop loop;
+        for (unsigned g = h; !traced[g]; g = next_boundary(g)) {
+            traced[g] = true;
+            loop.push_back(vertex(g / 3, g % 3));
+        }
+        loops[region[h / 3]].push_back(std::move(loop));
+    }
+    // Keep a region whole when its boundary is one counter-clockwise loop and
+    // at most a few clockwise holes, with no vertex repeated. Otherwise split it.
+    std::vector<Panel> result;
+    std::vector<std::vector<unsigned>> members(region_normal.size());
+    for (unsigned t : order) // Largest triangles first
+        members[region[t]].push_back(t);
+    std::vector<unsigned> seen;
+    std::vector<unsigned> triangle_owner(nt);
+    std::vector<bool> used(nt);
+    // OCCT reads a face with hundreds of holes far more slowly than the same
+    // area split into panels: a honeycomb layer of Forme-Box took twice as long
+    // to open. Such regions are split like any other.
+    constexpr size_t max_holes = 4;
+    for (unsigned r = 0; r < region_normal.size(); ++r) {
+        auto &bounds = loops[r];
+        const V normal = region_normal[r];
+        size_t outer = bounds.size();
+        bool simple = !bounds.empty() && bounds.size() <= max_holes + 1;
+        seen.clear();
+        for (size_t i = 0; i < bounds.size() && simple; ++i) {
+            V twice_area(0., 0., 0.);
+            for (size_t j = 0; j < bounds[i].size(); ++j)
+                twice_area += cross3(pos(bounds[i][j]), pos(bounds[i][(j + 1) % bounds[i].size()]));
+            if (dot3(twice_area, normal) > 0) {
+                simple = outer == bounds.size(); // A single outer loop.
+                outer = i;
+            }
+            seen.insert(seen.end(), bounds[i].begin(), bounds[i].end());
+        }
+        std::sort(seen.begin(), seen.end());
+        simple = simple && outer < bounds.size() && std::adjacent_find(seen.begin(), seen.end()) == seen.end();
+        if (simple) {
+            std::swap(bounds[0], bounds[outer]);
+            for (unsigned t : members[r])
+                triangle_owner[t] = unsigned(result.size());
+            result.push_back({std::move(bounds), normal});
+            continue;
+        }
+        // Split into simple panels of at most 32 vertices, each grown across
+        // single edges from the largest remaining triangle of the region.
+        for (unsigned seed : members[r]) {
+            if (used[seed])
+                continue;
+            Loop loop{vertex(seed, 0), vertex(seed, 1), vertex(seed, 2)};
+            used[seed] = true;
+            triangle_owner[seed] = unsigned(result.size());
+            for (size_t j = 0; j < loop.size();) {
+                const unsigned across = edge.at(key(loop[(j + 1) % loop.size()], loop[j]));
+                const unsigned t = across / 3, c = vertex(t, across % 3 + 2);
+                if (loop.size() < 32 && !used[t] && region[t] == r &&
+                    std::find(loop.begin(), loop.end(), c) == loop.end()) {
+                    loop.insert(loop.begin() + j + 1, c);
+                    used[t] = true;
+                    triangle_owner[t] = unsigned(result.size());
+                } else
+                    ++j;
+            }
+            result.push_back({{std::move(loop)}, normal});
+        }
     }
     // OCCT ShapeFix_Shell restarts its search at the first unused face
     // whenever it accepts a face. Emit edge-connected faces in BFS order:
@@ -184,14 +279,16 @@ std::vector<Panel> panels(const manifold::MeshGL64 &m, const std::function<void(
         if (i % 4096 == 0)
             report(.8 + .2 * i / result.size());
         auto &face = result[queue[i]];
-        unsigned previous = face.ids.back();
-        for (unsigned current : face.ids) {
-            unsigned adjacent = owner[edge.at(key(current, previous)) / 3];
-            if (!visited[adjacent]) {
-                visited[adjacent] = true;
-                queue.push_back(adjacent);
+        for (const Loop &loop : face.loops) {
+            unsigned previous = loop.back();
+            for (unsigned current : loop) {
+                unsigned adjacent = triangle_owner[edge.at(key(current, previous)) / 3];
+                if (!visited[adjacent]) {
+                    visited[adjacent] = true;
+                    queue.push_back(adjacent);
+                }
+                previous = current;
             }
-            previous = current;
         }
         connected.emplace_back(std::move(face));
     }
@@ -560,17 +657,16 @@ DATA;
             if (f % 1024 == 0)
                 report(double(f) / faces.size());
             auto &face = faces[f];
-            std::vector<int> list;
-            for (auto v : face.ids) {
-                if (!pts[v])
-                    pts[v] = xyz(mesh.GetVertPos(v), true);
-                list.push_back(pts[v]);
+            // A void shell is written inside out: reverse every loop.
+            std::vector<Loop> loops = face.loops;
+            for (auto &loop : loops) {
+                if (invert)
+                    std::reverse(loop.begin(), loop.end());
+                for (auto v : loop)
+                    if (!pts[v])
+                        pts[v] = xyz(mesh.GetVertPos(v), true);
             }
-            V n = face.normal;
-            if (invert) {
-                std::reverse(list.begin(), list.end());
-                n = -n;
-            }
+            const V n = invert ? -face.normal : face.normal;
             auto &d = dirs[{llround(n.x * 1e12), llround(n.y * 1e12), llround(n.z * 1e12)}];
             if (!d.id) {
                 d.id = xyz(n, false);
@@ -580,35 +676,37 @@ DATA;
             // cache may represent several nearby normals. Discard only
             // coordinates multiplied by exactly zero in the plane equation.
             // Equality then proves coplanarity without rounding a dot product.
-            const V origin = mesh.GetVertPos(invert ? face.ids.back() : face.ids.front());
+            const unsigned first = loops.front().front();
+            const V origin = mesh.GetVertPos(first);
             auto &plane = d.planes[{d.normal.x == 0 ? 0.0 : origin.x,
                                     d.normal.y == 0 ? 0.0 : origin.y,
                                     d.normal.z == 0 ? 0.0 : origin.z}];
             if (!plane) {
                 int axis = next();
-                out << "AXIS2_PLACEMENT_3D('',#" << list[0] << ",#" << d.id << ",$";
+                out << "AXIS2_PLACEMENT_3D('',#" << pts[first] << ",#" << d.id << ",$";
                 end();
                 plane = next();
                 out << "PLANE('',#" << axis;
                 end();
             }
-            if (explicit_edges) {
-                auto order = face.ids;
-                if (invert)
-                    std::reverse(order.begin(), order.end());
+            std::vector<int> bounds;
+            for (size_t k = 0; k < loops.size(); ++k) {
+                const auto &order = loops[k];
+                std::vector<int> list;
                 for (size_t j = 0; j < order.size(); ++j)
-                    list[j] = edge(order[j], order[(j + 1) % order.size()]);
+                    list.push_back(explicit_edges ? edge(order[j], order[(j + 1) % order.size()]) : pts[order[j]]);
+                int loop = next();
+                out << (explicit_edges ? "EDGE_LOOP(''," : "POLY_LOOP('',");
+                refs(list);
+                end();
+                bounds.push_back(next());
+                out << (k ? "FACE_BOUND('',#" : "FACE_OUTER_BOUND('',#") << loop << ",.T.";
+                end();
             }
-            int loop = next();
-            out << (explicit_edges ? "EDGE_LOOP(''," : "POLY_LOOP('',");
-            refs(list);
-            end();
-            int bound = next();
-            out << "FACE_OUTER_BOUND('',#" << loop << ",.T.";
-            end();
             face_ids.push_back(next());
-            out << (explicit_edges ? "ADVANCED_FACE('',(#" : "FACE_SURFACE('',(#") << bound << "),#" << plane
-                << ",.T.";
+            out << (explicit_edges ? "ADVANCED_FACE(''," : "FACE_SURFACE('',");
+            refs(bounds);
+            out << ",#" << plane << ",.T.";
             end();
         }
         int id = next();

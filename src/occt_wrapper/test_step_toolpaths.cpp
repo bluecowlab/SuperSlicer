@@ -12,6 +12,8 @@
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepGProp.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
+#include <BRepTools.hxx>
+#include <TopoDS.hxx>
 #include <Bnd_Box.hxx>
 #include <GProp_GProps.hxx>
 #include <STEPCAFControl_Reader.hxx>
@@ -586,6 +588,8 @@ struct RectangularExport
     double volume = 0;
     double xmin = 0, ymin = 0, zmin = 0, xmax = 0, ymax = 0, zmax = 0;
     size_t bodies = 0;
+    size_t faces = 0;
+    size_t holes = 0; // Inner wires of planar faces
 
     bool contains(double x, double y, double z) const
     {
@@ -606,6 +610,12 @@ RectangularExport export_rectangular(const std::vector<StepBead> &beads,
     const StepReader reader(file);
     result.shape = reader.tool->GetShape(reader.roots.Value(1));
     result.bodies = solids(result.shape).size();
+    for (TopExp_Explorer face(result.shape, TopAbs_FACE); face.More(); face.Next()) {
+        ++result.faces;
+        const TopoDS_Wire outer = BRepTools::OuterWire(TopoDS::Face(face.Current()));
+        for (TopExp_Explorer wire(face.Current(), TopAbs_WIRE); wire.More(); wire.Next())
+            result.holes += !wire.Current().IsSame(outer);
+    }
     GProp_GProps properties;
     BRepGProp::VolumeProperties(result.shape, properties);
     result.volume = properties.Mass();
@@ -638,6 +648,9 @@ TEST_CASE("Rectangular profile closes a loop with square corners in both directi
         INFO("clockwise " << clockwise);
         const auto r = export_rectangular({flat_path(square)});
         CHECK(r.bodies == 1);
+        // Whole planar faces: a top and a bottom with one hole each, 4 outer and 4 inner sides.
+        CHECK(r.faces == 10);
+        CHECK(r.holes == 2);
         // 10.4² - 9.6² mm² over .2 mm.
         CHECK(r.volume == Approx(16. * .2).margin(1e-6));
         CHECK(r.xmin == Approx(-.2).margin(1e-6));
@@ -787,4 +800,16 @@ TEST_CASE("Rectangular profile keeps the full height of combined infill", "[step
     const auto r = export_rectangular({flat_path({{0, 0}, {10, 0}}), combined});
     CHECK(r.volume == Approx(10 * .4 * .2 + 10 * .4 * .4).margin(1e-6));
     CHECK(r.contains(5, 5, .1));
+}
+
+TEST_CASE("Rectangular object fusion writes each straight wall as one face", "[step_toolpaths][rectangular]")
+{
+    const std::vector<std::array<double, 2>> square{{0, 0}, {10, 0}, {10, 10}, {0, 10}, {0, 0}};
+    const auto r = export_rectangular({flat_path(square, .4, 1, .2), flat_path(square, .4, 2, .4), flat_path(square, .4, 3, .6)},
+                                      StepToolpathGrouping::RectangularByObject);
+    CHECK(r.bodies == 1);
+    CHECK(r.volume == Approx(3 * 16. * .2).margin(1e-6));
+    // Each wall spans the three layers: 4 outer and 4 inner sides, a top and a bottom.
+    CHECK(r.faces == 10);
+    CHECK(r.holes == 2);
 }
