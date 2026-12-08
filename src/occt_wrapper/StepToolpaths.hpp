@@ -44,10 +44,6 @@ struct StepToolpathOptions
 {
     StepToolpathGrouping grouping = StepToolpathGrouping::SeparateSegments;
     std::vector<std::string> object_names;
-    // Rectangular profiles only: size each rectangle to the cross-section
-    // area of the nominal bead instead of its full width. For an ordinary
-    // bead this is the extrusion spacing, so adjacent beads just touch.
-    bool equivalent_width = false;
 };
 
 enum class StepExportPhase { Build, FuseLayers, FuseObjects, Assemble, Transfer, Write, Publish };

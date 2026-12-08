@@ -420,31 +420,6 @@ std::vector<XY> joint(const Seg &p, const Seg &q)
 namespace clip = ClipperLib_Z;
 constexpr double clip_scale = 1e6; // integer units per mm: a 1 nm grid
 
-// Beads meant to touch, such as perimeters one spacing apart, end up a
-// fraction of a micrometre apart or overlapping once their coordinates are
-// rounded. Close the gaps narrower than 1 µm (dilate, then erode by half
-// of it) so that no face is a few nm wide. Long mitres keep every corner
-// down to about one degree exactly.
-clip::Paths close_gaps(const clip::Paths &paths)
-{
-    constexpr double half_gap = .5e-3 * clip_scale;
-    clip::ClipperOffset grow(100.), shrink(100.);
-    // With Z coordinates, the constructor cannot initialize the 3D point
-    // which tracks the lowest contour. Clear() sets it as intended.
-    grow.Clear();
-    shrink.Clear();
-    clip::Paths grown, shrunk, result;
-    grow.AddPaths(paths, clip::jtMiter, clip::etClosedPolygon);
-    grow.Execute(grown, half_gap);
-    shrink.AddPaths(grown, clip::jtMiter, clip::etClosedPolygon);
-    shrink.Execute(shrunk, -half_gap);
-    clip::Clipper simple(clip::ioStrictlySimple);
-    simple.AddPaths(shrunk, clip::ptSubject, true);
-    if (!simple.Execute(clip::ctUnion, result, clip::pftNonZero, clip::pftNonZero))
-        throw std::runtime_error("Rectangular gap closing failed");
-    return result;
-}
-
 // Fill the holes into which no bead fits, such as the small triangles left
 // where flat-ended infill lines turn along a perimeter. They change from one
 // layer to the next: kept, they split the faces of every layer and leave
@@ -474,8 +449,7 @@ clip::Paths fill_small_holes(clip::Paths paths, double max_area)
 // Consecutive selected segments of a path are joined by mitred outer corners.
 // Winding preserves the holes between beads, except those smaller than the
 // square of the narrowest bead.
-clip::Paths footprint(const std::vector<Seg> &segments, const std::vector<bool> &selected, bool closing,
-                      const Meter &report)
+clip::Paths footprint(const std::vector<Seg> &segments, const std::vector<bool> &selected, const Meter &report)
 {
     const auto point = [](double x, double y) {
         return clip::IntPoint(std::llround(x * clip_scale), std::llround(y * clip_scale), 0);
@@ -538,8 +512,6 @@ clip::Paths footprint(const std::vector<Seg> &segments, const std::vector<bool> 
             throw std::runtime_error("Rectangular layer union failed");
     }
     report(1);
-    if (closing)
-        boundaries = close_gaps(boundaries);
     return fill_small_holes(std::move(boundaries), narrowest * narrowest);
 }
 
@@ -567,25 +539,12 @@ M slab(const clip::Paths &boundaries, double bottom, double top)
 // Z interval of one extruded slab.
 using Band = std::pair<double, double>;
 
-// Cross-section area of the nominal bead, as in SuperSlicer's Flow model:
-// a circle for bridges, an ellipse for a bead narrower than its height,
-// otherwise a rectangle with two half-discs.
-double bead_area(const Seg &s)
-{
-    if (s.bridge)
-        return PI * s.w * s.w / 4;
-    if (s.w < s.h)
-        return PI * s.w * s.h / 4;
-    return s.h * (s.w - s.h) + PI * s.h * s.h / 4;
-}
-
 // Extrude a layer between its print plane and the given height below it.
 // A segment taller than the layer, such as infill combined over several
 // layers, extends further down to its own height in additional slabs.
-M extrude_layer(Geometry &layer, double height, bool equivalent_width, std::vector<Band> &bands,
-                const Meter &report)
+M extrude_layer(Geometry &layer, double height, std::vector<Band> &bands, const Meter &report)
 {
-    auto &segments = layer.flat_segments;
+    const auto &segments = layer.flat_segments;
     const double top = snap(segments.front().z);
     const double bottom = snap(top - height);
     if (!(top > bottom))
@@ -601,21 +560,15 @@ M extrude_layer(Geometry &layer, double height, bool equivalent_width, std::vect
         }
         layer.witnesses.emplace_back((s.a + s.x) * .5, (s.b + s.y) * .5, (bottom + top) * .5);
     }
-    for (Seg &s : segments) {
+    for (const Seg &s : segments) {
         const double floor = snap(top - s.h);
-        const bool tall = !s.bridge && floor < bottom - 1e-4 && floor >= 0.;
-        if (tall)
+        if (!s.bridge && floor < bottom - 1e-4 && floor >= 0.)
             floors.push_back(floor);
-        // The rectangle spans the layer, or the full height of a taller bead.
-        // Snap that height: identical layers must give identical widths.
-        if (equivalent_width)
-            s.w = bead_area(s) / snap(tall ? top - floor : top - bottom);
     }
     std::sort(floors.begin(), floors.end(), std::greater<>());
     floors.erase(std::unique(floors.begin(), floors.end()), floors.end());
     const double share = .8 / (1 + floors.size());
-    // Equivalent widths make neighbouring beads touch: close their seams.
-    std::vector<M> slabs{slab(footprint(segments, std::vector<bool>(segments.size(), true), equivalent_width,
+    std::vector<M> slabs{slab(footprint(segments, std::vector<bool>(segments.size(), true),
                                         [&](double f) { report(share * f); }),
                               bottom, top)};
     bands.assign(1, {bottom, top});
@@ -625,8 +578,7 @@ M extrude_layer(Geometry &layer, double height, bool equivalent_width, std::vect
         std::vector<bool> selected(segments.size());
         for (size_t i = 0; i < segments.size(); ++i)
             selected[i] = !segments[i].bridge && snap(top - segments[i].h) <= floors[k];
-        slabs.push_back(slab(footprint(segments, selected, equivalent_width,
-                                       [&](double f) { report(share * (k + 1 + f)); }),
+        slabs.push_back(slab(footprint(segments, selected, [&](double f) { report(share * (k + 1 + f)); }),
                              floors[k], ceiling));
         bands.push_back({floors[k], ceiling});
         ceiling = floors[k];
@@ -1108,7 +1060,7 @@ bool write_faceted_step(const std::filesystem::path &file, const std::vector<Ste
                             throw std::runtime_error("Missing layer height for isolated bridge layer");
                     }
                 }
-                result = extrude_layer(g, height, options.equivalent_width, g.bands, meter);
+                result = extrude_layer(g, height, g.bands, meter);
                 previous = entry.first;
                 previous_top = top;
                 g.flat_segments.clear();

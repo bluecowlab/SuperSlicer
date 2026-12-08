@@ -163,7 +163,7 @@ if(SLIC3R_BUILD_TESTS AND SLIC3R_STEP_FREECAD_PYTHON)
     add_test(NAME step_forme_box_read COMMAND "${SLIC3R_STEP_FREECAD_PYTHON}"
              "${CMAKE_CURRENT_SOURCE_DIR}/verify_forme_box.py" "${exported}")
     set_tests_properties(step_forme_box_read PROPERTIES FIXTURES_REQUIRED forme_box TIMEOUT 900)
-    foreach(mode IN ITEMS rect-layer rect-object rect-layer-eq rect-object-eq)
+    foreach(mode IN ITEMS rect-layer rect-object)
         set(rect_file "${CMAKE_BINARY_DIR}/step-validation/Forme-Box-${mode}.step")
         add_test(NAME step_forme_box_${mode} COMMAND step_forme_box "${fixture}" "${rect_file}" ${mode})
         set_tests_properties(step_forme_box_${mode} PROPERTIES FIXTURES_SETUP ${mode} TIMEOUT 300)
@@ -171,9 +171,6 @@ if(SLIC3R_BUILD_TESTS AND SLIC3R_STEP_FREECAD_PYTHON)
     add_test(NAME step_rectangular_read COMMAND "${SLIC3R_STEP_FREECAD_PYTHON}"
              "${CMAKE_CURRENT_SOURCE_DIR}/verify_rectangular_forme_box.py"
              "${CMAKE_BINARY_DIR}/step-validation/Forme-Box-rect-object.step"
-             "${CMAKE_BINARY_DIR}/step-validation/Forme-Box-rect-layer.step"
-             "${CMAKE_BINARY_DIR}/step-validation/Forme-Box-rect-object-eq.step"
-             "${CMAKE_BINARY_DIR}/step-validation/Forme-Box-rect-layer-eq.step")
-    set_tests_properties(step_rectangular_read PROPERTIES
-                         FIXTURES_REQUIRED "rect-object;rect-layer;rect-object-eq;rect-layer-eq" TIMEOUT 1800)
+             "${CMAKE_BINARY_DIR}/step-validation/Forme-Box-rect-layer.step")
+    set_tests_properties(step_rectangular_read PROPERTIES FIXTURES_REQUIRED "rect-object;rect-layer" TIMEOUT 900)
 endif()

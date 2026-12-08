@@ -1,7 +1,6 @@
-"""Verify the rectangular STEP exports of Forme-Box. Run with FreeCAD Python.
+"""Verify both rectangular STEP exports of Forme-Box. Run with FreeCAD Python.
 
-Arguments: the object and layer exports with nominal widths, then optionally
-the object and layer exports with equivalent widths."""
+Arguments: the object export, then the layer export."""
 import math
 import sys
 import time
@@ -13,10 +12,8 @@ import Part
 # Independent references (docs/reference/rectangular_reference.py): GEOS
 # union of the source XY rectangles and of their mitred or bevelled joints,
 # times the distance between consecutive print planes, summed over all layers.
-# Holes smaller than the square of the narrowest bead are filled. Equivalent
-# widths (--equivalent) also close the gaps narrower than 1 µm.
+# Holes smaller than the square of the narrowest bead are filled.
 NOMINAL = {"width": 39.866, "volume": 4153.98470, "layer_11": 188.51297}
-EQUIVALENT = {"width": 39.8231, "volume": 4117.96175, "layer_11": 246.01575}
 
 
 def verify(path, by_layer, expected=NOMINAL):
@@ -45,6 +42,3 @@ def verify(path, by_layer, expected=NOMINAL):
 if __name__ == "__main__":
     verify(sys.argv[1], False)
     verify(sys.argv[2], True)
-    if len(sys.argv) > 4:
-        verify(sys.argv[3], False, EQUIVALENT)
-        verify(sys.argv[4], True, EQUIVALENT)
