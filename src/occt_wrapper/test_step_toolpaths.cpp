@@ -911,3 +911,28 @@ TEST_CASE("Equivalent rectangular widths close gaps below one micrometre", "[ste
         CHECK(r.volume == Approx(10 * .8 * .2).margin(1e-6));
     }
 }
+
+TEST_CASE("Rectangular profile fills the holes into which no bead fits", "[step_toolpaths][rectangular]")
+{
+    const auto loop = [](double side, int layer) {
+        return flat_path({{0, 0}, {side, 0}, {side, side}, {0, side}, {0, 0}}, .4, layer, .2 * layer);
+    };
+    // A .5 mm loop of .4 mm beads leaves a .1 x .1 mm hole, below .4 x .4 mm: filled.
+    const auto small = export_rectangular({loop(.5, 1)});
+    CHECK(small.bodies == 1);
+    CHECK(small.faces == 6);
+    CHECK(small.holes == 0);
+    CHECK(small.volume == Approx(.9 * .9 * .2).margin(1e-6));
+    CHECK(small.contains(.25, .25, .1));
+    // A 1 mm loop leaves a .6 x .6 mm hole: kept.
+    const auto large = export_rectangular({loop(1., 1)});
+    CHECK(large.faces == 10);
+    CHECK(large.holes == 2);
+    CHECK(large.volume == Approx((1.4 * 1.4 - .6 * .6) * .2).margin(1e-6));
+    CHECK_FALSE(large.contains(.5, .5, .1));
+    // Stacked filled layers leave no cavity in the object.
+    const auto stacked = export_rectangular({loop(.5, 1), loop(.5, 2)}, StepToolpathGrouping::RectangularByObject);
+    CHECK(stacked.bodies == 1);
+    CHECK(stacked.faces == 6);
+    CHECK(stacked.volume == Approx(.9 * .9 * .4).margin(1e-6));
+}

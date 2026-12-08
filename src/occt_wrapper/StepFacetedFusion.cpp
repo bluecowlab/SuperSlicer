@@ -445,9 +445,35 @@ clip::Paths close_gaps(const clip::Paths &paths)
     return result;
 }
 
+// Fill the holes into which no bead fits, such as the small triangles left
+// where flat-ended infill lines turn along a perimeter. They change from one
+// layer to the next: kept, they split the faces of every layer and leave
+// cavities between the layers of an object.
+clip::Paths fill_small_holes(clip::Paths paths, double max_area)
+{
+    const double limit = max_area * clip_scale * clip_scale;
+    const size_t count = paths.size();
+    paths.erase(std::remove_if(paths.begin(), paths.end(),
+                               [&](const clip::Path &path) {
+                                   const double area = clip::Area(path);
+                                   return area < 0. && -area < limit;
+                               }),
+                paths.end());
+    if (paths.size() == count)
+        return paths;
+    // Unite again: an island left inside a filled hole joins its surroundings.
+    clip::Clipper merge(clip::ioStrictlySimple);
+    merge.AddPaths(paths, clip::ptSubject, true);
+    clip::Paths result;
+    if (!merge.Execute(clip::ctUnion, result, clip::pftNonZero, clip::pftNonZero))
+        throw std::runtime_error("Rectangular hole filling failed");
+    return result;
+}
+
 // Union of the flat-ended rectangular footprints of the selected segments.
 // Consecutive selected segments of a path are joined by mitred outer corners.
-// Winding preserves the holes between beads.
+// Winding preserves the holes between beads, except those smaller than the
+// square of the narrowest bead.
 clip::Paths footprint(const std::vector<Seg> &segments, const std::vector<bool> &selected, bool closing,
                       const Meter &report)
 {
@@ -457,6 +483,7 @@ clip::Paths footprint(const std::vector<Seg> &segments, const std::vector<bool> 
     clip::Clipper merge(clip::ioStrictlySimple), local(clip::ioStrictlySimple);
     clip::Paths boundaries;
     size_t pending = 0, batches = 0;
+    double narrowest = std::numeric_limits<double>::infinity();
     // Every footprint is counter-clockwise, so that NonZero filling unites them.
     const auto add_joint = [&](const Seg &p, const Seg &q) {
         clip::Path polygon;
@@ -487,6 +514,7 @@ clip::Paths footprint(const std::vector<Seg> &segments, const std::vector<bool> 
             continue;
         if (i % 512 == 0)
             report(double(i) / segments.size());
+        narrowest = std::min(narrowest, s.w);
         const auto [dx, dy] = half_width(s);
         clip::Path rect{point(s.a - dx, s.b - dy), point(s.x - dx, s.y - dy),
                         point(s.x + dx, s.y + dy), point(s.a + dx, s.b + dy)};
@@ -510,7 +538,9 @@ clip::Paths footprint(const std::vector<Seg> &segments, const std::vector<bool> 
             throw std::runtime_error("Rectangular layer union failed");
     }
     report(1);
-    return closing ? close_gaps(boundaries) : boundaries;
+    if (closing)
+        boundaries = close_gaps(boundaries);
+    return fill_small_holes(std::move(boundaries), narrowest * narrowest);
 }
 
 // Vertical prism over a footprint, checked against its area times height.

@@ -13,9 +13,10 @@ import Part
 # Independent references (docs/reference/rectangular_reference.py): GEOS
 # union of the source XY rectangles and of their mitred or bevelled joints,
 # times the distance between consecutive print planes, summed over all layers.
-# Equivalent widths (--equivalent) also close the gaps narrower than 1 µm.
-NOMINAL = {"width": 39.866, "volume": 4149.90815, "layer_11": 188.48353}
-EQUIVALENT = {"width": 39.8231, "volume": 4109.91701, "layer_11": 245.98112}
+# Holes smaller than the square of the narrowest bead are filled. Equivalent
+# widths (--equivalent) also close the gaps narrower than 1 µm.
+NOMINAL = {"width": 39.866, "volume": 4153.98470, "layer_11": 188.51297}
+EQUIVALENT = {"width": 39.8231, "volume": 4117.96175, "layer_11": 246.01575}
 
 
 def verify(path, by_layer, expected=NOMINAL):

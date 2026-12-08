@@ -14,7 +14,8 @@ int main(int argc, char **argv)
 {
     using namespace Slic3r;
     namespace fs = std::filesystem;
-    if (argc != 3 && argc != 4)
+    // An optional fifth argument "any" exports another project than Forme-Box.
+    if (argc < 3 || argc > 5)
         return 2;
     try {
         DynamicPrintConfig config;
@@ -40,7 +41,7 @@ int main(int argc, char **argv)
         std::set<int> layers;
         size_t count=0;
         for(const auto &b:beads){ layers.insert(b.layer_id); count+=b.segments.size(); }
-        if(layers.size()!=15 || count!=5417)
+        if((argc != 5 || std::string(argv[4]) != "any") && (layers.size()!=15 || count!=5417))
             throw std::runtime_error("Unexpected Forme-Box toolpaths");
         auto start=std::chrono::steady_clock::now();
         int milestone=-1;
@@ -55,7 +56,7 @@ int main(int argc, char **argv)
         };
         std::string warnings;
         StepToolpathOptions options{StepToolpathGrouping::FuseByObject,result.object_names};
-        if (argc == 4) {
+        if (argc >= 4) {
             const std::string mode(argv[3]);
             if (mode.rfind("rect-object", 0) == 0)
                 options.grouping = StepToolpathGrouping::RectangularByObject;
