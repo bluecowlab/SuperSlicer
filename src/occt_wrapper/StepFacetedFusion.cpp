@@ -669,6 +669,29 @@ class StepStream
         end();
         return id;
     }
+    // Every direction is written once per file, with the vector of unit
+    // length of the edges which follow it. Faces in the same plane share it,
+    // across solids too.
+    struct Written {
+        int id = 0, vector = 0;
+        V value{};
+    };
+    std::map<std::array<long long, 3>, Written> directions;
+    Written &direction(V d)
+    {
+        auto &w = directions[{llround(d.x * 1e12), llround(d.y * 1e12), llround(d.z * 1e12)}];
+        if (!w.id) {
+            w.id = xyz(d, false);
+            w.value = d;
+        }
+        return w;
+    }
+    struct Direction {
+        int id = 0;
+        V normal{};
+        std::map<std::array<double, 3>, int> planes;
+    };
+    std::map<std::array<long long, 3>, Direction> dirs;
 
   public:
     // Some OCCT readers treat the complex FACETED_BREP + BREP_WITH_VOIDS
@@ -727,12 +750,14 @@ DATA;
                         end();
                     }
                 V delta = mesh.GetVertPos(vj) - mesh.GetVertPos(vi);
-                int direction = xyz(delta / len(delta), false);
-                int vector = next();
-                out << "VECTOR('',#" << direction << ",1.";
-                end();
+                auto &d = direction(delta / len(delta));
+                if (!d.vector) {
+                    d.vector = next();
+                    out << "VECTOR('',#" << d.id << ",1.";
+                    end();
+                }
                 int line = next();
-                out << "LINE('',#" << pts[vi] << ",#" << vector;
+                out << "LINE('',#" << pts[vi] << ",#" << d.vector;
                 end();
                 id = next();
                 out << "EDGE_CURVE('',#" << vertices[vi] << ",#" << vertices[vj] << ",#" << line << ",.T.";
@@ -743,12 +768,6 @@ DATA;
             end();
             return oriented;
         };
-        struct Direction {
-            int id = 0;
-            V normal{};
-            std::map<std::array<double, 3>, int> planes;
-        };
-        std::map<std::array<long long, 3>, Direction> dirs;
         for (size_t f = 0; f < faces.size(); ++f) {
             if (f % 1024 == 0)
                 report(double(f) / faces.size());
@@ -765,8 +784,9 @@ DATA;
             const V n = invert ? -face.normal : face.normal;
             auto &d = dirs[{llround(n.x * 1e12), llround(n.y * 1e12), llround(n.z * 1e12)}];
             if (!d.id) {
-                d.id = xyz(n, false);
-                d.normal = n;
+                const auto &w = direction(n);
+                d.id = w.id;
+                d.normal = w.value;
             }
             // Use the normal actually written, since the existing direction
             // cache may represent several nearby normals. Discard only
