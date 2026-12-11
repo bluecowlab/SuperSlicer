@@ -125,7 +125,57 @@ std::vector<Panel> panels(const manifold::MeshGL64 &m, bool prismatic, const std
     std::vector<double> areas(nt);
     std::vector<V> normals(nt);
     auto pos = [&](unsigned i) { return m.GetVertPos(i); };
-    auto vertex = [&](size_t t, int j) { return unsigned(m.triVerts[3 * t + j % 3]); };
+    auto corners = m.triVerts;
+    auto vertex = [&](size_t t, int j) { return unsigned(corners[3 * t + j % 3]); };
+    if (prismatic) {
+        // Where a vertex lies on the straight side of a face, the mesh holds a
+        // needle: a triangle of no width between that side and the vertex. A
+        // face which kept one alone, or crossed one, would have a part of no
+        // width. Turn the edge the needle shares with the triangle across its
+        // longest side: both then end at the vertex, and neither is flat.
+        // A sliver with a side of a few nanometres is no such needle: its
+        // short side vanishes when the points are written on their grid.
+        constexpr double flat = 2e-6, apart = 2e-5;
+        std::unordered_map<uint64_t, unsigned> half;
+        half.reserve(nt * 3);
+        for (unsigned i = 0; i < nt; ++i)
+            for (unsigned j = 0; j < 3; ++j)
+                half.emplace(key(vertex(i, j), vertex(i, j + 1)), 3 * i + j);
+        // The longest side of a triangle if its third vertex lies on it, else 3.
+        auto base = [&](unsigned t, bool away) {
+            double side[3];
+            for (int j = 0; j < 3; ++j)
+                side[j] = len(pos(vertex(t, j + 1)) - pos(vertex(t, j)));
+            const int j = int(std::max_element(side, side + 3) - side);
+            const V a = pos(vertex(t, j)), b = pos(vertex(t, j + 1)), c = pos(vertex(t, j + 2));
+            if (!(len(cross3(b - a, c - a)) < flat * side[j]))
+                return 3;
+            return !away || (len(c - a) > apart && len(c - b) > apart) ? j : 3;
+        };
+        for (int sweep = 0, turned = 1; sweep < 8 && turned; ++sweep) {
+            turned = 0;
+            for (unsigned t = 0; t < nt; ++t) {
+                const int j = base(t, true);
+                if (j == 3)
+                    continue;
+                const unsigned a = vertex(t, j), b = vertex(t, j + 1), c = vertex(t, j + 2);
+                const auto across = half.find(key(b, a));
+                if (across == half.end())
+                    continue;
+                const unsigned u = across->second / 3, d = vertex(u, across->second % 3 + 2);
+                // A flat neighbour waits for its own turn. The new edge must not exist yet.
+                if (u == t || d == c || base(u, false) != 3 || half.count(key(c, d)) || half.count(key(d, c)))
+                    continue;
+                half.erase(key(a, b));
+                half.erase(key(b, a));
+                corners[3 * t] = b, corners[3 * t + 1] = c, corners[3 * t + 2] = d;
+                corners[3 * u] = c, corners[3 * u + 1] = a, corners[3 * u + 2] = d;
+                half[key(b, c)] = 3 * t, half[key(c, d)] = 3 * t + 1, half[key(d, b)] = 3 * t + 2;
+                half[key(c, a)] = 3 * u, half[key(a, d)] = 3 * u + 1, half[key(d, c)] = 3 * u + 2;
+                ++turned;
+            }
+        }
+    }
     for (unsigned i = 0; i < nt; ++i) {
         if (i % 4096 == 0)
             report(0.25 * i / nt);
@@ -275,6 +325,10 @@ std::vector<Panel> panels(const manifold::MeshGL64 &m, bool prismatic, const std
         }
         // Split into simple panels of at most 32 vertices, each grown across
         // single edges from the largest remaining triangle of the region.
+        // A needle joins a panel as it joins a face: only across the edge on
+        // which its third vertex lies, whatever the size of the panel. Across
+        // another edge it would link two parts of the panel by a strip of no
+        // width. A needle left over starts a panel of needles alone.
         for (unsigned seed : members[r]) {
             if (used[seed])
                 continue;
@@ -284,7 +338,8 @@ std::vector<Panel> panels(const manifold::MeshGL64 &m, bool prismatic, const std
             for (size_t j = 0; j < loop.size();) {
                 const unsigned across = edge.at(key(loop[(j + 1) % loop.size()], loop[j]));
                 const unsigned t = across / 3, c = vertex(t, across % 3 + 2);
-                if (loop.size() < 32 && !used[t] && region[t] == r &&
+                const bool fits = needle[t] ? closes(across) : loop.size() < 32 && !needle[seed];
+                if (fits && !used[t] && region[t] == r &&
                     std::find(loop.begin(), loop.end(), c) == loop.end()) {
                     loop.insert(loop.begin() + j + 1, c);
                     used[t] = true;
@@ -795,8 +850,8 @@ DATA;
     // With on_grid, the vertices are written on the 10 nm grid. Those which
     // fall on the same grid point become one point, and the edge between them
     // vanishes from the loops. A face which that would spoil keeps its exact
-    // vertices instead: one left with fewer than three points, passing twice
-    // through a point, turned over or losing half of its area.
+    // vertices instead: one with a hole left with fewer than three points,
+    // passing twice through a point, turned over or losing half of its area.
     int shell(const manifold::MeshGL64 &mesh, const std::vector<Panel> &faces, bool invert, bool on_grid,
               const std::function<void(double)> &report)
     {
@@ -824,6 +879,12 @@ DATA;
                 kept.pop_back();
             return kept;
         };
+        // A face whose vertices all fall on one or two points is not written.
+        // Its neighbours lose the same edges, and meet each other instead.
+        auto gone = [&](const Panel &face) {
+            return std::all_of(face.loops.begin(), face.loops.end(),
+                               [&](const Loop &loop) { return merged(loop).size() < 3; });
+        };
         // Twice the area of a loop seen along the normal of its face.
         auto area = [&](const Loop &loop, V normal, bool as_written) {
             auto at = [&](unsigned v) { return as_written ? written(v) : mesh.GetVertPos(v); };
@@ -842,6 +903,8 @@ DATA;
                         same[v] = exact[v] ? v : first.try_emplace(cell(v), v).first->second;
             std::vector<unsigned> seen;
             for (const auto &face : faces) {
+                if (gone(face))
+                    continue;
                 bool sound = true;
                 seen.clear();
                 for (const auto &loop : face.loops) {
@@ -867,6 +930,8 @@ DATA;
             if (f % 1024 == 0)
                 report(double(f) / faces.size());
             auto &face = faces[f];
+            if (gone(face))
+                continue;
             // A void shell is written inside out: reverse every loop.
             std::vector<Loop> loops;
             for (const auto &original : face.loops) {

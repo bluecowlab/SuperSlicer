@@ -939,3 +939,44 @@ TEST_CASE("Rectangular STEP writes its points on a 10 nm grid", "[step_toolpaths
         CHECK(properties.Mass() == Approx((10 + 7) * std::hypot(1., slope) * .4 * .2).margin(1e-4));
     }
 }
+
+TEST_CASE("Rectangular layer of three crossing line families stays valid", "[step_toolpaths][rectangular]")
+{
+    // Lines at 45, 105 and 165 degrees meet three by three, as in a star infill:
+    // the sides of the cells carry many aligned vertices, and the top of the
+    // layer has more holes than one face may keep.
+    const double side = 14., spacing = 3., left = 144., front = 119.;
+    auto lines = [&](uint16_t layer) {
+        std::vector<StepBead> beads{
+            flat_path({{left, front}, {left + side, front}, {left + side, front + side}, {left, front + side}, {left, front}},
+                      .45, layer, .2 * layer)};
+        for (int family = 0; family < 3; ++family) {
+            const double angle = pi / 4 + family * pi / 3, dx = std::cos(angle), dy = std::sin(angle);
+            for (int i = -8; i <= 8; ++i) {
+                // The line through the centre, shifted along its normal, clipped to the square.
+                const double x0 = 151.3 - dy * i * spacing, y0 = 125.7 + dx * i * spacing;
+                double low = -1e9, high = 1e9;
+                for (int axis = 0; axis < 2; ++axis) {
+                    const double origin = axis ? y0 - front : x0 - left, step = axis ? dy : dx;
+                    const double a = (0 - origin) / step, b = (side - origin) / step;
+                    low = std::max(low, std::min(a, b));
+                    high = std::min(high, std::max(a, b));
+                }
+                if (high - low > 1.)
+                    beads.push_back(flat_path({{x0 + dx * low, y0 + dy * low}, {x0 + dx * high, y0 + dy * high}}, .45,
+                                              layer, .2 * layer));
+            }
+        }
+        return beads;
+    };
+    const auto layer = export_rectangular(lines(1));
+    CHECK(layer.bodies == 1);
+    CHECK(BRepCheck_Analyzer(layer.shape).IsValid());
+    auto both = lines(1);
+    for (auto &bead : lines(2))
+        both.push_back(bead);
+    const auto object = export_rectangular(both, StepToolpathGrouping::RectangularByObject);
+    CHECK(object.bodies == 1);
+    CHECK(BRepCheck_Analyzer(object.shape).IsValid());
+    CHECK(object.volume == Approx(2 * layer.volume).epsilon(1e-5));
+}
