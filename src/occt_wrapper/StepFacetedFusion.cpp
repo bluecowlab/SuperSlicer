@@ -115,7 +115,9 @@ uint64_t key(unsigned a, unsigned b)
 // Gather each maximal edge-connected region of coplanar triangles into one
 // face bounded by its outer loop and its holes. A region with many holes, or
 // whose boundary passes twice through a vertex, is split into simple panels.
-std::vector<Panel> panels(const manifold::MeshGL64 &m, const std::function<void(double)> &report)
+// A prismatic solid, made of extruded layers, only has horizontal and
+// vertical faces: its coplanarity test may be tolerant.
+std::vector<Panel> panels(const manifold::MeshGL64 &m, bool prismatic, const std::function<void(double)> &report)
 {
     const size_t nt = m.triVerts.size() / 3;
     std::unordered_map<uint64_t, unsigned> edge;
@@ -150,9 +152,34 @@ std::vector<Panel> panels(const manifold::MeshGL64 &m, const std::function<void(
     };
     // Grow every region from its largest triangle, whose plane is the most
     // accurate. Each added vertex must lie on that plane within 1e-9 mm.
+    // In a prismatic solid, the union of the layers is simplified within
+    // 10 nm: an exact test would leave a wall in two triangles, or apart from
+    // the same wall one layer up. Accept 20 nm and 0.25 degree there. The
+    // facets of a rounded bead are too close to each other for that.
+    const double flatness = prismatic ? 2e-5 : 1e-9, alignment = prismatic ? 1 - 1e-5 : 1 - 1e-10;
+    // A needle, flatter than 2 nm, has no reliable normal. It joins a face
+    // only across an edge on which its third vertex lies: that vertex then
+    // adds a point to a straight boundary. Across another edge it would draw
+    // a spike of no width.
+    constexpr double needle_height = 2e-6;
+    std::vector<bool> needle(nt);
+    for (unsigned i = 0; prismatic && i < nt; ++i) {
+        double longest = 0.;
+        for (int j = 0; j < 3; ++j)
+            longest = std::max(longest, len(pos(vertex(i, j + 1)) - pos(vertex(i, j))));
+        needle[i] = areas[i] < needle_height * longest;
+    }
+    // Whether the vertex facing half-edge h lies on it.
+    auto closes = [&](unsigned h) {
+        const V a = pos(vertex(h / 3, h % 3)), b = pos(vertex(h / 3, h % 3 + 1)), c = pos(vertex(h / 3, h % 3 + 2));
+        const double along = dot3(c - a, b - a) / dot3(b - a, b - a);
+        return len(c - (a + (b - a) * std::clamp(along, 0., 1.))) < needle_height;
+    };
     std::vector<unsigned> order(nt);
     std::iota(order.begin(), order.end(), 0);
-    std::sort(order.begin(), order.end(), [&](unsigned a, unsigned b) { return areas[a] > areas[b]; });
+    std::sort(order.begin(), order.end(), [&](unsigned a, unsigned b) {
+        return needle[a] != needle[b] ? needle[b] : areas[a] > areas[b];
+    });
     constexpr unsigned none = std::numeric_limits<unsigned>::max();
     std::vector<unsigned> region(nt, none);
     std::vector<V> region_normal;
@@ -163,6 +190,7 @@ std::vector<Panel> panels(const manifold::MeshGL64 &m, const std::function<void(
         const unsigned seed = order[k];
         if (region[seed] != none)
             continue;
+        // A needle only starts a face when no neighbour took it: it comes last.
         const unsigned r = unsigned(region_normal.size());
         const V normal = normals[seed], origin = pos(vertex(seed, 0));
         region_normal.push_back(normal);
@@ -173,8 +201,8 @@ std::vector<Panel> panels(const manifold::MeshGL64 &m, const std::function<void(
             stack.pop_back();
             for (unsigned j = 0; j < 3; ++j) {
                 const unsigned across = twin(3 * t + j), u = across / 3;
-                if (region[u] == none && dot3(normal, normals[u]) > 1 - 1e-10 &&
-                    std::abs(dot3(normal, pos(vertex(u, across % 3 + 2)) - origin)) < 1e-9) {
+                if (region[u] == none && (needle[u] ? closes(across) : dot3(normal, normals[u]) > alignment) &&
+                    std::abs(dot3(normal, pos(vertex(u, across % 3 + 2)) - origin)) < flatness) {
                     region[u] = r;
                     stack.push_back(u);
                 }
@@ -619,7 +647,7 @@ class StepStream
     std::ofstream out;
     std::ostringstream real_buffer;
     int last = 0;
-    bool explicit_edges = false;
+    bool voids = false;
     struct Child {
         int def, rep, placement;
     };
@@ -669,11 +697,10 @@ class StepStream
         end();
         return id;
     }
-    // Every direction is written once per file, with the vector of unit
-    // length of the edges which follow it. Faces in the same plane share it,
-    // across solids too.
+    // Every direction is written once per file. Faces in the same plane
+    // share it, across solids too.
     struct Written {
-        int id = 0, vector = 0;
+        int id = 0;
         V value{};
     };
     std::map<std::array<long long, 3>, Written> directions;
@@ -694,10 +721,11 @@ class StepStream
     std::map<std::array<long long, 3>, Direction> dirs;
 
   public:
-    // Some OCCT readers treat the complex FACETED_BREP + BREP_WITH_VOIDS
-    // as a plain solid. Use advanced topology for the entire product if
-    // any of its connected components encloses a negative shell.
-    void set_voids(bool present) { explicit_edges = present; }
+    // OCCT reads the complex FACETED_BREP + BREP_WITH_VOIDS as a plain solid
+    // and drops its cavities. It reads them from a plain BREP_WITH_VOIDS whose
+    // faces keep their compact POLY_LOOP bounds. Such a solid belongs to no
+    // faceted representation: its product uses a generic one.
+    void set_voids(bool present) { voids = present; }
     StepStream(const std::filesystem::path &file) : out(file, std::ios::binary)
     {
         out.exceptions(std::ios::badbit | std::ios::failbit);
@@ -737,37 +765,7 @@ DATA;
     int shell(const manifold::MeshGL64 &mesh, const std::vector<Panel> &faces, bool invert,
               const std::function<void(double)> &report)
     {
-        std::vector<int> pts(mesh.vertProperties.size() / 3), vertices(pts.size()), face_ids;
-        std::unordered_map<uint64_t, int> edges;
-        auto edge = [&](unsigned a, unsigned b) {
-            auto vi = std::min(a, b), vj = std::max(a, b);
-            auto &id = edges[key(vi, vj)];
-            if (!id) {
-                for (auto v : {vi, vj})
-                    if (!vertices[v]) {
-                        vertices[v] = next();
-                        out << "VERTEX_POINT('',#" << pts[v];
-                        end();
-                    }
-                V delta = mesh.GetVertPos(vj) - mesh.GetVertPos(vi);
-                auto &d = direction(delta / len(delta));
-                if (!d.vector) {
-                    d.vector = next();
-                    out << "VECTOR('',#" << d.id << ",1.";
-                    end();
-                }
-                int line = next();
-                out << "LINE('',#" << pts[vi] << ",#" << d.vector;
-                end();
-                id = next();
-                out << "EDGE_CURVE('',#" << vertices[vi] << ",#" << vertices[vj] << ",#" << line << ",.T.";
-                end();
-            }
-            int oriented = next();
-            out << "ORIENTED_EDGE('',*,*,#" << id << (a < b ? ",.T." : ",.F.");
-            end();
-            return oriented;
-        };
+        std::vector<int> pts(mesh.vertProperties.size() / 3), face_ids;
         for (size_t f = 0; f < faces.size(); ++f) {
             if (f % 1024 == 0)
                 report(double(f) / faces.size());
@@ -810,9 +808,9 @@ DATA;
                 const auto &order = loops[k];
                 std::vector<int> list;
                 for (size_t j = 0; j < order.size(); ++j)
-                    list.push_back(explicit_edges ? edge(order[j], order[(j + 1) % order.size()]) : pts[order[j]]);
+                    list.push_back(pts[order[j]]);
                 int loop = next();
-                out << (explicit_edges ? "EDGE_LOOP(''," : "POLY_LOOP('',");
+                out << "POLY_LOOP('',";
                 refs(list);
                 end();
                 bounds.push_back(next());
@@ -820,7 +818,7 @@ DATA;
                 end();
             }
             face_ids.push_back(next());
-            out << (explicit_edges ? "ADVANCED_FACE(''," : "FACE_SURFACE('',");
+            out << "FACE_SURFACE('',";
             refs(bounds);
             out << ",#" << plane << ",.T.";
             end();
@@ -835,7 +833,7 @@ DATA;
     {
         if (holes.empty()) {
             int id = next();
-            out << (explicit_edges ? "MANIFOLD_SOLID_BREP('',#" : "FACETED_BREP('',#") << outer;
+            out << "FACETED_BREP('',#" << outer;
             end();
             return id;
         }
@@ -886,9 +884,7 @@ DATA;
         end();
         bodies.push_back(11);
         int rep = next();
-        out << (root             ? "SHAPE_REPRESENTATION('',"
-                : explicit_edges ? "ADVANCED_BREP_SHAPE_REPRESENTATION('',"
-                                 : "FACETED_BREP_SHAPE_REPRESENTATION('',");
+        out << (root || voids ? "SHAPE_REPRESENTATION(''," : "FACETED_BREP_SHAPE_REPRESENTATION('',");
         refs(bodies);
         out << ",#9";
         end();
@@ -938,7 +934,7 @@ DATA;
         out.close();
     }
 };
-size_t save_group(StepStream &writer, Geometry &g, const Meter &report)
+size_t save_group(StepStream &writer, Geometry &g, bool prismatic, const Meter &report)
 {
     double check_share = g.shapes.front().NumTri() > 100000 ? .55 : .20;
     verify(g, [&](double f) { report(f * check_share); });
@@ -957,7 +953,7 @@ size_t save_group(StepStream &writer, Geometry &g, const Meter &report)
         const auto mesh = shells[i].GetMeshGL64();
         const size_t size = shells[i].NumTri();
         auto meter = [&](double f) { report(check_share + (1 - check_share) * (done + size * f) / triangles); };
-        const auto faces = panels(mesh, [&](double f) { meter(.4 * f); });
+        const auto faces = panels(mesh, prismatic, [&](double f) { meter(.4 * f); });
         ids[i] = writer.shell(mesh, faces, volumes[i] < 0, [&](double f) { meter(.4 + .6 * f); });
         if (volumes[i] < 0) {
             size_t parent = shells.size();
@@ -1112,9 +1108,10 @@ bool write_faceted_step(const std::filesystem::path &file, const std::vector<Ste
             // the estimate for the last, much larger intersections.
             g.shapes = {unite(g.shapes, [&](double f) { meter(std::pow(f, 16)); }, rectangular ? 1e-6 : 1e-5)};
             if (rectangular) {
-                // Collapse sub-grid intersection edges. Rounding the vertices
-                // to a grid instead would split the faces it moves.
-                M clean = M(g.shapes.front().GetMeshGL64()).AsOriginal().Simplify(1e-6);
+                // Collapse the edges and ledges of a few nanometres left where
+                // the outlines of two layers cross on the 1 nm grid. Rounding
+                // the vertices to a grid instead would split the faces it moves.
+                M clean = M(g.shapes.front().GetMeshGL64()).AsOriginal().Simplify(1e-5);
                 if (clean.Status() != M::Error::NoError || !(clean.Volume() > 0) ||
                     std::abs(clean.Volume()-g.shapes.front().Volume()) > clean.Volume()*1e-6)
                     throw std::runtime_error("Invalid rectangular interface after simplification");
@@ -1142,7 +1139,8 @@ bool write_faceted_step(const std::filesystem::path &file, const std::vector<Ste
         for (size_t k = 0; k < results.size(); ++k) {
             auto &g = results[k];
             active = g.name;
-            size_t count = save_group(writer, g, begin(StepExportPhase::Transfer, k, results.size(), active));
+            size_t count = save_group(writer, g, rectangular,
+                                      begin(StepExportPhase::Transfer, k, results.size(), active));
             if (by_object && count > 1) {
                 if (!disconnected.empty())
                     disconnected += '\n';

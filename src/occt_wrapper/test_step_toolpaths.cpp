@@ -888,3 +888,19 @@ TEST_CASE("Rectangular profile fills the holes into which no bead fits", "[step_
     CHECK(stacked.faces == 6);
     CHECK(stacked.volume == Approx(.9 * .9 * .4).margin(1e-6));
 }
+
+TEST_CASE("Rectangular object fusion joins walls aligned within nanometres", "[step_toolpaths][rectangular]")
+{
+    // The upper bead follows the same oblique line and stops earlier. Its end
+    // corners are rounded to the 1 nm grid, a fraction of a nanometre off the
+    // sides of the lower bead: each side must still be a single L-shaped face.
+    const double slope = .333331;
+    const auto r = export_rectangular({flat_path({{0, 0}, {10, 10 * slope}}, .4, 1, .2),
+                                       flat_path({{0, 0}, {7, 7 * slope}}, .4, 2, .4)},
+                                      StepToolpathGrouping::RectangularByObject);
+    CHECK(r.bodies == 1);
+    // Bottom, two tops, the shared start, two ends and two sides.
+    CHECK(r.faces == 8);
+    const double length = std::hypot(1., slope);
+    CHECK(r.volume == Approx((10 + 7) * length * .4 * .2).margin(1e-6));
+}
