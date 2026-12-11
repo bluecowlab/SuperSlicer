@@ -697,6 +697,36 @@ class StepStream
         end();
         return id;
     }
+    // The points of a prismatic solid are written on a 10 nm grid, far below
+    // what a printer resolves: at most five decimals instead of sixteen
+    // digits. The grid coordinate is written from its integer, so that no
+    // binary rounding shows.
+    static constexpr long long grid = 100000; // Steps per millimetre
+    using Cell = std::array<long long, 3>;
+    void grid_real(long long steps)
+    {
+        if (steps < 0) {
+            out << '-';
+            steps = -steps;
+        }
+        out << steps / grid << '.';
+        std::string decimals = std::to_string(grid + steps % grid).substr(1);
+        decimals.erase(decimals.find_last_not_of('0') + 1);
+        out << decimals;
+    }
+    int grid_point(const Cell &cell)
+    {
+        int id = next();
+        out << "CARTESIAN_POINT('',(";
+        grid_real(cell[0]);
+        out << ',';
+        grid_real(cell[1]);
+        out << ',';
+        grid_real(cell[2]);
+        out << ')';
+        end();
+        return id;
+    }
     // Every direction is written once per file. Faces in the same plane
     // share it, across solids too.
     struct Written {
@@ -762,22 +792,91 @@ DATA;
 )";
         last = 11;
     }
-    int shell(const manifold::MeshGL64 &mesh, const std::vector<Panel> &faces, bool invert,
+    // With on_grid, the vertices are written on the 10 nm grid. Those which
+    // fall on the same grid point become one point, and the edge between them
+    // vanishes from the loops. A face which that would spoil keeps its exact
+    // vertices instead: one left with fewer than three points, passing twice
+    // through a point, turned over or losing half of its area.
+    int shell(const manifold::MeshGL64 &mesh, const std::vector<Panel> &faces, bool invert, bool on_grid,
               const std::function<void(double)> &report)
     {
-        std::vector<int> pts(mesh.vertProperties.size() / 3), face_ids;
+        const size_t count = mesh.vertProperties.size() / 3;
+        std::vector<int> pts(count), face_ids;
+        std::vector<unsigned> same(count); // The vertex whose point each vertex uses
+        std::iota(same.begin(), same.end(), 0u);
+        std::vector<bool> exact(count, !on_grid);
+        auto cell = [&](unsigned v) {
+            const V p = mesh.GetVertPos(v);
+            return Cell{llround(p.x * grid), llround(p.y * grid), llround(p.z * grid)};
+        };
+        auto written = [&](unsigned v) {
+            if (exact[v])
+                return mesh.GetVertPos(v);
+            const Cell c = cell(v);
+            return V(double(c[0]) / grid, double(c[1]) / grid, double(c[2]) / grid);
+        };
+        auto merged = [&](const Loop &loop) {
+            Loop kept;
+            for (unsigned v : loop)
+                if (kept.empty() || kept.back() != same[v])
+                    kept.push_back(same[v]);
+            while (kept.size() > 1 && kept.back() == kept.front())
+                kept.pop_back();
+            return kept;
+        };
+        // Twice the area of a loop seen along the normal of its face.
+        auto area = [&](const Loop &loop, V normal, bool as_written) {
+            auto at = [&](unsigned v) { return as_written ? written(v) : mesh.GetVertPos(v); };
+            const V origin = mesh.GetVertPos(loop.front());
+            V sum(0., 0., 0.);
+            for (size_t i = 0; i < loop.size(); ++i)
+                sum += cross3(at(loop[i]) - origin, at(loop[(i + 1) % loop.size()]) - origin);
+            return dot3(sum, normal);
+        };
+        for (bool again = on_grid; again;) {
+            again = false;
+            std::map<Cell, unsigned> first;
+            for (const auto &face : faces)
+                for (const auto &loop : face.loops)
+                    for (unsigned v : loop)
+                        same[v] = exact[v] ? v : first.try_emplace(cell(v), v).first->second;
+            std::vector<unsigned> seen;
+            for (const auto &face : faces) {
+                bool sound = true;
+                seen.clear();
+                for (const auto &loop : face.loops) {
+                    const Loop kept = merged(loop);
+                    seen.insert(seen.end(), kept.begin(), kept.end());
+                    const double before = area(loop, face.normal, false);
+                    const double after = kept.size() < 3 ? 0. : area(kept, face.normal, true);
+                    sound = sound && before * after > 0 && std::abs(after) > std::abs(before) / 2;
+                }
+                std::sort(seen.begin(), seen.end());
+                sound = sound && std::adjacent_find(seen.begin(), seen.end()) == seen.end();
+                if (sound)
+                    continue;
+                for (const auto &loop : face.loops)
+                    for (unsigned v : loop)
+                        if (!exact[v]) {
+                            exact[v] = true;
+                            again = true;
+                        }
+            }
+        }
         for (size_t f = 0; f < faces.size(); ++f) {
             if (f % 1024 == 0)
                 report(double(f) / faces.size());
             auto &face = faces[f];
             // A void shell is written inside out: reverse every loop.
-            std::vector<Loop> loops = face.loops;
-            for (auto &loop : loops) {
+            std::vector<Loop> loops;
+            for (const auto &original : face.loops) {
+                loops.push_back(merged(original));
+                auto &loop = loops.back();
                 if (invert)
                     std::reverse(loop.begin(), loop.end());
                 for (auto v : loop)
                     if (!pts[v])
-                        pts[v] = xyz(mesh.GetVertPos(v), true);
+                        pts[v] = exact[v] ? xyz(mesh.GetVertPos(v), true) : grid_point(cell(v));
             }
             const V n = invert ? -face.normal : face.normal;
             auto &d = dirs[{llround(n.x * 1e12), llround(n.y * 1e12), llround(n.z * 1e12)}];
@@ -791,7 +890,7 @@ DATA;
             // coordinates multiplied by exactly zero in the plane equation.
             // Equality then proves coplanarity without rounding a dot product.
             const unsigned first = loops.front().front();
-            const V origin = mesh.GetVertPos(first);
+            const V origin = written(first);
             auto &plane = d.planes[{d.normal.x == 0 ? 0.0 : origin.x,
                                     d.normal.y == 0 ? 0.0 : origin.y,
                                     d.normal.z == 0 ? 0.0 : origin.z}];
@@ -954,7 +1053,7 @@ size_t save_group(StepStream &writer, Geometry &g, bool prismatic, const Meter &
         const size_t size = shells[i].NumTri();
         auto meter = [&](double f) { report(check_share + (1 - check_share) * (done + size * f) / triangles); };
         const auto faces = panels(mesh, prismatic, [&](double f) { meter(.4 * f); });
-        ids[i] = writer.shell(mesh, faces, volumes[i] < 0, [&](double f) { meter(.4 + .6 * f); });
+        ids[i] = writer.shell(mesh, faces, volumes[i] < 0, prismatic, [&](double f) { meter(.4 + .6 * f); });
         if (volumes[i] < 0) {
             size_t parent = shells.size();
             double smallest = std::numeric_limits<double>::max();

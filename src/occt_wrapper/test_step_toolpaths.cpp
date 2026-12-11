@@ -691,7 +691,7 @@ TEST_CASE("Rectangular profile follows a discretized circle without notches", "[
         INFO("phase " << phase);
         const auto m = export_rectangular({flat_path(moved, width)});
         CHECK(m.bodies == 1);
-        CHECK(m.volume == Approx(perimeter * width * .2).epsilon(1e-6));
+        CHECK(m.volume == Approx(perimeter * width * .2).epsilon(1e-5)); // Points on a 10 nm grid
         CHECK_FALSE(m.contains(cx, cy, .1));
     }
 }
@@ -902,5 +902,40 @@ TEST_CASE("Rectangular object fusion joins walls aligned within nanometres", "[s
     // Bottom, two tops, the shared start, two ends and two sides.
     CHECK(r.faces == 8);
     const double length = std::hypot(1., slope);
-    CHECK(r.volume == Approx((10 + 7) * length * .4 * .2).margin(1e-6));
+    // The 10 nm grid of the written points moves each side by a few nanometres.
+    CHECK(r.volume == Approx((10 + 7) * length * .4 * .2).margin(1e-4));
+}
+
+TEST_CASE("Rectangular STEP writes its points on a 10 nm grid", "[step_toolpaths][rectangular]")
+{
+    // An oblique bead has corners on no decimal grid. Its points are written
+    // with five decimals at most, and the solid keeps its faces and volume.
+    const double slope = .333331;
+    const std::vector<StepBead> beads{flat_path({{0, 0}, {10, 10 * slope}}, .4, 1, .2),
+                                      flat_path({{0, 0}, {7, 7 * slope}}, .4, 2, .4)};
+    for (auto mode : {StepToolpathGrouping::RectangularByLayer, StepToolpathGrouping::RectangularByObject}) {
+        TestDirectory folder;
+        const auto file = folder.path / "grid.step";
+        std::string error;
+        REQUIRE(write_step(file, beads, {}, error, {mode, {}}));
+        std::ifstream in(file, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        const std::string tag = "CARTESIAN_POINT('',(";
+        size_t points = 0, longest = 0;
+        for (size_t at = text.find(tag); at != std::string::npos; at = text.find(tag, at + 1)) {
+            ++points;
+            const size_t end = text.find(')', at + tag.size());
+            for (size_t dot = text.find('.', at); dot < end; dot = text.find('.', dot + 1))
+                longest = std::max(longest, text.find_first_not_of("0123456789", dot + 1) - dot - 1);
+        }
+        CHECK(points > 8);
+        CHECK(longest <= 5);
+        const StepReader reader(file);
+        const TopoDS_Shape shape = reader.tool->GetShape(reader.roots.Value(1));
+        CHECK(BRepCheck_Analyzer(shape).IsValid());
+        GProp_GProps properties;
+        BRepGProp::VolumeProperties(shape, properties);
+        CHECK(properties.Mass() == Approx((10 + 7) * std::hypot(1., slope) * .4 * .2).margin(1e-4));
+    }
 }
