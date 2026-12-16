@@ -1,12 +1,14 @@
 # RC release pipeline
 
-A release starts when a maintainer **pushes a version tag**. `release_rc.yml` runs only
-for the push that creates that tag: it prepares a draft release for it, then builds and
-uploads the platforms with missing files. No build passes through a maintainer's computer.
+A release starts when a maintainer **pushes a version tag**. `release_rc.yml` prepares
+a draft, then builds and uploads the platforms with missing files. The `-citest`
+suffix is reserved for an explicit, manually started rehearsal.
 
 | Event | Workflow | Result |
 | --- | --- | --- |
-| Push of a new tag `n.n.n.n` or `n.n.n.n-suffix` | `release_rc.yml` | Draft release of that tag, Windows signed in production |
+| Push of a new version tag except `*-test*` and `*-citest*` | `release_rc.yml` | Stops before creating a draft or building any platform if production signing is disabled |
+| Push of `n.n.n.n-citest` | None | Reserves the exact commit for a rehearsal |
+| Manual **RC release orchestrator** with `test_signing` checked | `release_rc.yml` | Test-signed `-citest` draft, never for publication |
 | Push to branch `rc` | `ci_rc.yml` | Five unsigned RC builds as Actions artifacts; no tag, no draft, read-only |
 | Push to `debug_win`, or manual run | `ccpp_win_rc.yml` | Unsigned Windows RC diagnostic |
 | Push to `rc-macintel`, or manual run of a macOS/Linux RC workflow | that workflow | Unsigned diagnostic of one target |
@@ -31,9 +33,53 @@ DMG/MSI/AppImage/TGZ files are uploaded directly as release assets, without the 
 envelope used by GitHub Actions' artifact storage. Extra TGZ diagnostics remain
 available in the individual macOS/GTK2 build artifacts.
 
-## Trigger and permissions
+## Rehearse a release with the test certificate
 
-Create the tag on the release commit and push **that tag alone**:
+1. Deploy these workflows to the default branch first. On a temporary branch,
+   set `version.inc` to a **new, unused** test version, for example
+   `SLIC3R_RC_VERSION` = `2,7,63,6`, `SLIC3R_RC_VERSION_DOTS` = `2.7.63.6` and
+   `SLIC3R_VERSION_TAG` = `-citest+UNKNOWN`. Push that branch and the matching
+   `2.7.63.6-citest` tag at **the same commit**. No release starts on this push.
+2. In **Actions → RC release orchestrator → Run workflow**, select that branch
+   and check **Rehearse a draft with SignPath TEST signing**. The checkbox defaults
+   to off; an unchecked manual run stops before any release write. The workflow
+   derives the tag from `version.inc` and checks it against the dispatch commit.
+   There is no input to select production signing. Leave `SIGNPATH_ENABLED=false`
+   while production signing is disabled. See [SignPath setup](../signpath/README.md).
+3. This runs the five RC builds, with two SignPath test requests for Windows.
+   It requires a **new** draft. Use **Re-run failed jobs** in the original run
+   for a failed build or upload. A second dispatch cannot adopt an existing draft.
+4. Check **Release / summary**. It requires the five successful publishers, exactly
+   seven assets with SHA-256 digests matching their verified manifests, and the
+   [test footer](../release-footer-citest.md) with the policy URL for this tag.
+   The summary shows the hashes and footer so reviewers can inspect the evidence
+   without seeing private draft notes. Missing GitHub digests fail the rehearsal.
+
+The [2.7.63.5-citest rehearsal](https://github.com/supermerill/SuperSlicer/actions/runs/49293572913)
+verified all seven SHA-256 digests after retrying macOS ARM without rebuilding
+or re-signing Windows.
+
+The draft is marked **TEST ONLY — DO NOT PUBLISH** and flagged as a prerelease.
+It contains test-signed Windows files, not trusted release binaries. Keep the run
+link, draft, tag and a screenshot until review is complete: the policy URL uses
+the tag. Afterwards an administrator with the `Version tags` bypass can remove
+the draft first, then its test tag and branch. Never relax the official tag rules.
+Only the exact `-citest` suffix enables a rehearsal; other excluded tags do nothing.
+
+## Production trigger and permissions
+
+Before creating an official tag:
+
+1. Check the [SignPath production preconditions](../signpath/README.md#production-preconditions).
+2. Verify that the release commit belongs to the protected branch for its series
+   (`2.7` → `master_27`, `3.0` → `master_30`), even for a maintenance release
+   after the default branch changes. Both deletion and force-push protection
+   must be active.
+3. In **Settings → Environments → release-signing**, replace the placeholder
+   `signing-disabled-no-release` with the exact **Tag** name (no branch, wildcard
+   or `refs/tags/` prefix). Require maintainer review for each signing attempt
+   and disable administrator bypass.
+4. Set `SIGNPATH_ENABLED=true` only when ready. Create and push **that tag alone**:
 
 ```bash
 git tag 2.7.63.0-beta <commit>
@@ -44,7 +90,7 @@ The tag must equal the version of `version.inc` at that commit (`2.7.63.0`,
 `2.7.63.0-beta`, `2.7.63.0-rc.1`; no `v` prefix, no `+...`). Preparation refuses, before
 any GitHub write: another event, a deleted or force-updated tag, a tag that does not match
 `version.inc`, and a tag that does not point at the checked-out commit (annotated tags are
-resolved to their commit). There is no manual run and no branch run. Push one tag per
+resolved to their commit). Production cannot be started manually. Push one tag per
 `git push`: GitHub does not start workflows for a push of more than three tags.
 
 CI **never creates, moves or deletes a tag**. If the tag disappears, preparation stops
@@ -78,10 +124,34 @@ internal Actions artifact, not an additional release download.
 
 The final summary also needs `contents: write` because GitHub restricts draft-release
 visibility to push-capable tokens, even for GET requests. Its `verify` command only
-reads GitHub state and never changes or publishes the release.
+reads GitHub state and never changes or publishes the release. The same applies
+to `windows_authorize`: check the tag, workflow revision and SHA in GitHub before
+approving. This job rechecks the private draft after approval, without the
+SignPath token. The read-only signer requires approval from the current attempt
+and rechecks the tag, branch and absence of a public release before each request.
+Review both requests separately in SignPath. Remove the tag authorization after
+the recovery window.
 
 The API helper uses only the job's `GH_TOKEN` (`github.token`). It never reads
 `githubtoken.ini`, requires no maintainer PAT and never prints authentication headers.
+
+## macOS and Ubuntu dependency caches
+
+The [macOS](../actions/macos-deps/action.yml) and [Ubuntu](../actions/linux-deps/action.yml)
+actions cache `deps/build/destdir`. Nightly and RC use the same key for the same
+target and toolchain. Debug, Intel/ARM and GTK2/GTK3 have separate keys. The key
+includes the OS and architecture, CMake, Xcode and SDK or GCC, and a hash of the
+dependency recipes and the corresponding local action. Changing `version.inc` or
+application packaging alone does not invalidate it. Keep changes to the dependency
+build in `deps/macos.sh` or `deps/linux.sh`.
+
+To populate caches that new tags can read, run the four individual RC workflows
+manually on the default branch (`master_27`). Matching keys alone do not share
+caches between sibling branches or tags: a cache saved only on a nightly branch
+will not help a release tag. On a hit, macOS skips the dependency tools and library build;
+its application job requires an exact restore. Ubuntu still installs the system
+packages needed to compile the application. For an exceptional rebuild, delete
+the relevant cache under **Actions → Caches** or bump `deps-v1` in the local action.
 
 ## Required failures and safe resume
 
@@ -97,11 +167,11 @@ The API helper uses only the job's `GH_TOKEN` (`github.token`). It never reads
   build or upload: delete that draft first, so that a draft never mixes files of two
   commits. A draft created before this record existed is adopted only while it has no
   release files. Edit release notes only outside the managed footer block.
-- A complete platform is skipped with a warning. A partially uploaded platform is
-  rebuilt, but its publisher sends only the absent names. Existing uploaded assets
-  are kept unchanged and never overwritten or deleted, even if a rebuild produces
-  different bytes. This assumes existing assets are trusted; their presence alone
-  is not proof of their origin or signature.
+- A production retry skips builds with a unique, unexpired `release-<platform>-<attempt>`
+  artifact in the original run. The publisher downloads that ID, validates its
+  manifest and checks the size and SHA-256 of every existing companion before
+  adding a missing file. The summary requires all five publishers, seven matching
+  GitHub digests and the exact managed footer. Existing files are never replaced.
 - An empty/incomplete GitHub upload (`starter`, zero bytes, etc.) is an explicit
   error. Inspect/remove only that failed upload manually before retrying. The helper
   does not delete remote assets on your behalf.
@@ -109,10 +179,21 @@ The API helper uses only the job's `GH_TOKEN` (`github.token`). It never reads
   summary lists complete/missing files and platform results and fails if files remain
   missing. A complete release is **still a draft**, never published automatically.
 
-Use **Re-run failed jobs** or re-run the workflow on the **same commit** to resume.
-Release filenames do not change the next day. Intermediate Actions artifact names
-include `run_attempt`; diagnostics can be replaced inside the same run, but release
-assets cannot. Expired intermediate artifacts may require rebuilding their platform.
+For production, use the **original run**:
+
+| Failure | Retry |
+| --- | --- |
+| Build or initial signing configuration check | **Re-run all jobs** to refresh the draft inventory before recompiling any missing target |
+| Approval or signing, no staged Windows release artifact | Re-run **Windows / approve production signing** for a fresh approval within the seven-day lifetime of the unsigned input |
+| Upload or summary | **Re-run failed jobs**; for a missing ZIP or MSI, re-run **Windows / publish to draft** only |
+
+A full retry can recover a partial Windows pair without compilation or signing:
+the publisher must match the existing companion against the original artifact.
+If a staged artifact has **no** corresponding draft file, retry its original
+publisher first, using the ID from the build job. A name alone is not proof of
+origin. If the original artifact is missing, expired, ambiguous or divergent,
+stop, preserve the draft and inspect the original run and signing requests.
+If recovery is impossible, use a new version and tag rather than mixing builds.
 
 The master's concurrency group serializes runs of the same tag and does not cancel a
 running release; different tags do not wait for each other. GitHub can replace an older *pending* run with a newer pending run. Ref and
@@ -122,15 +203,17 @@ until the workflow has finished**. Never publish it while jobs are still uploadi
 
 ## Signing and notes
 
-The Windows release requires `SIGNPATH_ENABLED=true`, the production policy and a
-valid production certificate. Its first job fails **before compilation** if production
-signing is disabled, rather than filling a draft with unsigned final Windows files. The
-packaging worker also refuses production signing unless it is called by
-`release_rc.yml` for a tag push.
-Other platforms are independent. Self-signed integration tests remain exclusively in
-the manually opted-in nightly workflow; see [SignPath setup](../signpath/README.md).
+For official tags, `Release / prepare` requires `SIGNPATH_ENABLED=true` and the
+exact policy slugs `release-signing` and `test-signing`. If any of these checks
+fail, it stops **before creating a draft or starting any platform build**.
+Platform builds and uploads run independently after preparation succeeds.
 
-The footer is read from [`.github/release-footer.md`](../release-footer.md) at the
+The Windows packaging worker requires a valid production certificate for signing
+and accepts production requests only from `release_rc.yml` on a tag push.
+Only manual `-citest` rehearsals and opted-in manual nightlies use the self-signed
+test certificate; see [SignPath setup](../signpath/README.md).
+
+The production footer is read from [`.github/release-footer.md`](../release-footer.md) at the
 release commit. `{{CODE_SIGNING_POLICY_URL}}` becomes a link to the policy at that tag.
 The helper owns only its delimited footer block: handwritten release notes before
 and after it are preserved across retries. You still write the release notes and

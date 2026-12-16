@@ -100,7 +100,11 @@ changes. This way we can ensure that nobody wastes their time and no conflicts a
 
 Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
 
-Windows code signing through SignPath is being set up; existing releases are not retroactively signed. Team roles, signing scope and privacy information are described in the [code signing policy](doc/Code%20signing%20policy.md). See the [integration instructions](.github/signpath/README.md) for the current setup and test-certificate limitations.
+Windows code signing is currently being set up. Existing releases
+have not been signed through SignPath.
+
+See our [Code signing policy](doc/Code%20signing%20policy.md) for
+details about signing, team responsibilities and privacy.
 
 ## License and attribution
 
@@ -114,4 +118,4 @@ PrusaSlicer is originally based on Slic3r by Alessandro Ranellucci.
 Slic3r is licensed under the _GNU Affero General Public License, version 3_.
 Slic3r was created by Alessandro Ranellucci with the help of many other contributors.
 
-The _GNU Affero General Public License, version 3_ ensures that if you **use** any part of this software in any way (even behind a web server), your software must be released under the same license.
+See the [GNU Affero General Public License, version 3](LICENSE) for the terms of copying, modifying and distributing SuperSlicer, including the source code obligations for modified versions used over a network.

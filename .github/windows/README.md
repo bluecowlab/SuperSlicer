@@ -85,34 +85,41 @@ The Windows nightly and the three RC entry points use the same two workers; a ru
 
 1. **Signing**: decided before any compilation. `production` only in `release_rc.yml` (tag
    push), whose first Windows job fails if production signing is not configured; `test`
-   only for a manual nightly with `sign`; `none` everywhere else (`ci_rc.yml`,
+   only for a manual nightly with `sign` or an explicit `-citest` rehearsal with
+   `test_signing`; `none` everywhere else (`ci_rc.yml`,
    `ccpp_win_rc.yml`, nightly pushes).
 2. **`windows_build.yml`**: MSVC dependencies, then compilation of the requested commit. It
    uploads the unsigned `package/` folder with `windows-build.json` (commit, mode, versions,
    MSI name and the size and SHA-256 of every file) and outputs that artifact ID. It has no
    secret, runs no WiX and never calls SignPath.
-3. **`windows_package.yml`**: downloads that exact artifact ID from the same run, checks out
+3. **Production only**: `windows_authorize` requires approval in the `release-signing`
+   environment. It checks the tag and draft again after approval. Its authorization
+   expires at the end of the run attempt.
+4. **`windows_package.yml`**: the unsigned, test and production jobs share the same steps.
+   The selected job downloads that exact artifact ID from the same run, checks out
    the same commit and refuses any missing, extra or modified file, another commit or a
    version that does not match `version.inc`. The five SuperSlicer binaries must report the
    recorded ProductVersion. It then signs (if requested), builds the MSI with WiX 3.14.1
    from `src/platform/msw/winInstaller.wxs.in` rendered from this checkout (never a WiX
    source from the artifact), and stages the release files when called by `release_rc.yml`.
    Each signing mode uses only its own SignPath policy; a missing slug is an error.
-4. **Publisher**: `publish_windows` in `release_rc.yml` only.
+5. **Publisher**: `publish_windows` in `release_rc.yml` only.
 
 Before any upload, `Test-InstallerPayload.ps1` unpacks the MSI with an administrative
 extraction (`msiexec /a`, nothing installed) and requires exactly the EXE/DLL files of the
 package folder, byte for byte, and the expected MSI ProductVersion. It refuses an MSI that
 would run a custom action during that extraction. For RC release files it also checks that
 the portable ZIP has a single root folder, no installer and the same EXE/DLL files. This
-compares contents only; installation and upgrade are tested separately in a VM. The
-fixture test is `.github/windows/tests/Test-InstallerContents.ps1` (Windows, WiX v3).
+compares contents only. The Windows fixture test
+`.github/windows/tests/Test-InstallerContents.ps1` also exercises the compiled MSI's
+upgrade conditions and property assignments without installing a product.
 
-Triggers, artifact names (`rc_SuperSlicer-win64`, `rc_SuperSlicer-win64.msi`,
-`nightly_SuperSlicer-win64`, `nightly_SuperSlicer-win64.msi`, `test-signed_nightly_...`) and
-signing rules are unchanged. The nightly date is recorded once in `windows-build.json`;
+Portable and MSI artifact names start with `rc_` or `nightly_`. Manual test signing
+adds `test-signed_` to either prefix. The nightly date is recorded once in `windows-build.json`;
 packaging after midnight keeps it. The unsigned package is kept 7 days so that a failed packaging job can be
-re-run without recompiling; that re-run must still be confirmed on GitHub before relying on it.
+re-run without recompiling. For production, restart at the approval job if no signed
+release artifact was staged. For an upload failure, retry only the original publisher
+as described in [safe resume](../release/README.md#required-failures-and-safe-resume).
 Unsigned packaging never receives the SignPath token.
 
 ## Nightly MSI version and date
@@ -137,5 +144,22 @@ are included in `python -B -m unittest discover -s .github/scripts/tests -v`.
 Windows Installer compares only the first three version components. The existing MSI
 template keeps `Product Id="*"` and `AllowSameVersionUpgrades="yes"`: a rebuilt nightly
 can replace one with the same version, but this does not order nightlies chronologically
-or prevent returning to an older nightly. Installation/upgrade behavior still needs a
-VM test. RC versions and the manual-only SignPath test-signing rules are unchanged.
+or prevent returning to an older nightly.
+
+## Upgrading from the public 2.7.61.10 MSI
+
+The [2.7.61.10 Windows installer](https://github.com/supermerill/SuperSlicer/releases/tag/2.7.61.10)
+used a different `UpgradeCode`. Installing over it without removing it registers two
+products in one folder. Uninstalling the older one then deletes the newer one's files.
+
+Keep the current `SLIC3R_GUID`. The WiX template detects the old family but adds only
+the published MSI's `ProductCode` to the normal upgrade list, even if a newer build
+is also registered. The old MSI did not save `InstallDir`, so its `superslicer.exe`
+component supplies the directory when no path is already set. Windows Installer
+removes the old products inside the installation transaction, before copying files.
+
+For an end-to-end check, install the public MSI, then the candidate MSI. Check that
+there is one installed product, both shortcuts point to its launcher and the files
+match the candidate's administrative extraction. Repeat with a custom path and a
+same-version nightly. Uninstall the candidate and check the folder, shortcuts and
+installer registry entries are gone.
