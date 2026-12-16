@@ -173,4 +173,14 @@ if(SLIC3R_BUILD_TESTS AND SLIC3R_STEP_FREECAD_PYTHON)
              "${CMAKE_BINARY_DIR}/step-validation/Forme-Box-rect-object.step"
              "${CMAKE_BINARY_DIR}/step-validation/Forme-Box-rect-layer.step")
     set_tests_properties(step_rectangular_read PROPERTIES FIXTURES_REQUIRED "rect-object;rect-layer" TIMEOUT 900)
+    # Three cubes saved from the GUI: on one of them, two vertices of a
+    # slanted wall fell on neighbouring points of the 10 nm grid, and the
+    # edge between them crossed the face.
+    set(plate "${CMAKE_SOURCE_DIR}/../tests/plateau-trois-cubes.3mf")
+    set(plate_file "${CMAKE_BINARY_DIR}/step-validation/plateau-trois-cubes-rect-object.step")
+    add_test(NAME step_three_cubes_rect_object COMMAND step_forme_box "${plate}" "${plate_file}" rect-object any)
+    set_tests_properties(step_three_cubes_rect_object PROPERTIES FIXTURES_SETUP three-cubes TIMEOUT 300)
+    add_test(NAME step_three_cubes_read COMMAND "${SLIC3R_STEP_FREECAD_PYTHON}"
+             "${CMAKE_CURRENT_SOURCE_DIR}/verify_valid_solids.py" "${plate_file}" 3)
+    set_tests_properties(step_three_cubes_read PROPERTIES FIXTURES_REQUIRED three-cubes TIMEOUT 900)
 endif()

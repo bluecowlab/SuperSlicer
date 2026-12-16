@@ -37,11 +37,14 @@ int main(int argc, char **argv)
         fs::create_directories(output.parent_path());
         auto gcode = output;
         print.export_gcode(gcode.replace_extension(".gcode").string(), &result, nullptr);
-        auto beads = extract_toolpath_beads(result, std::nullopt);
+        // Another project may hold several objects: read them as the export
+        // dialog does for all sliced objects.
+        const bool any = argc == 5 && std::string(argv[4]) == "any";
+        auto beads = any ? extract_labeled_toolpath_beads(result) : extract_toolpath_beads(result, std::nullopt);
         std::set<int> layers;
         size_t count=0;
         for(const auto &b:beads){ layers.insert(b.layer_id); count+=b.segments.size(); }
-        if((argc != 5 || std::string(argv[4]) != "any") && (layers.size()!=15 || count!=5417))
+        if(!any && (layers.size()!=15 || count!=5417))
             throw std::runtime_error("Unexpected Forme-Box toolpaths");
         auto start=std::chrono::steady_clock::now();
         int milestone=-1;

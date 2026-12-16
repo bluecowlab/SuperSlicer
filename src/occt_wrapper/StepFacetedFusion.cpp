@@ -851,7 +851,8 @@ DATA;
     // fall on the same grid point become one point, and the edge between them
     // vanishes from the loops. A face which that would spoil keeps its exact
     // vertices instead: one with a hole left with fewer than three points,
-    // passing twice through a point, turned over or losing half of its area.
+    // passing twice through a point, turned over, losing half of its area or
+    // keeping an edge between neighbouring grid points.
     int shell(const manifold::MeshGL64 &mesh, const std::vector<Panel> &faces, bool invert, bool on_grid,
               const std::function<void(double)> &report)
     {
@@ -913,6 +914,15 @@ DATA;
                     const double before = area(loop, face.normal, false);
                     const double after = kept.size() < 3 ? 0. : area(kept, face.normal, true);
                     sound = sound && before * after > 0 && std::abs(after) > std::abs(before) / 2;
+                    // An edge between neighbouring grid points points anywhere:
+                    // seen in the plane of a slanted face, it can run back
+                    // along the previous edge and cross the loop.
+                    for (size_t i = 0; sound && i < kept.size(); ++i) {
+                        const unsigned a = kept[i], b = kept[(i + 1) % kept.size()];
+                        const V step = written(b) - written(a);
+                        sound = (exact[a] && exact[b]) ||
+                                std::max({std::abs(step.x), std::abs(step.y), std::abs(step.z)}) > 1.5 / grid;
+                    }
                 }
                 std::sort(seen.begin(), seen.end());
                 sound = sound && std::adjacent_find(seen.begin(), seen.end()) == seen.end();
